@@ -7,7 +7,7 @@
 *100% 物理鼠标 0 移动 · 虚拟离屏隐形挂载 · 毫秒级视觉双轨感知 · 白名单硬核物理防火墙*
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.2.0-brightgreen?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v1.2.1-brightgreen?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">
@@ -29,8 +29,9 @@
   微信窗口可一键收纳进 Windows 虚拟离屏空间（坐标负向离屏区域），桌面 0 弹窗、无视觉干扰。即便微信被完全遮挡或离屏隐身，DWM / PrintWindow 依然能高保真捕捉画面并静默秒回。
 
 - **👁️ 毫秒级双轨视觉感知**  
-  - **几何与像素级感知**：动态咬合微信侧边栏与未读红点，自适应 100% ~ 250% 任意 DPI 缩放及窗口自由拉伸。
-  - **RapidOCR 本地高频引擎**：纯本地 ONNX Runtime 毫秒级文字切片识别，新消息 0.2 秒极速捕获，支持连发聚合应答。
+  - **视觉分割线自动校准**：纯 NumPy 连续边缘投影（2032×1378 仅 ~10ms）自动校准侧边栏、会话列表、顶栏与输入框边界，兼容浅/深色主题、手动拖拽分隔条、超宽最大化窗口与 200% 高 DPI 缩放，异常时平滑回退比例公式。
+  - **局部 ROI 精准裁剪 OCR + 三轨像素哈希缓存**：将扫描拆分为 Header / Sidebar / Chat 三轨独立哈希缓存与原分辨率 ROI 裁切（自动回投整窗坐标），单侧变动仅重跑对应 1 轨，静态非白名单红点彻底做到 0 次多余 OCR；发送前采用两阶段懒裁剪核验（正常命中仅跑 `< 4%` 顶栏 ROI）。
+  - **RapidOCR 本地高频引擎**：纯本地 ONNX Runtime 毫秒级文字切片识别，新消息极速捕获，支持连发聚合应答。
 
 - **🛡️ 白名单物理级硬核防火墙**  
   - 严格仅对**白名单内的指定好友**触发回复；

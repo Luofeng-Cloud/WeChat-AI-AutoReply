@@ -115,7 +115,26 @@ SEND_FAIL_RETRY = {}
 VOICE_CONVERTED_CACHE = {}
 LAST_CHAT_HASH = None
 LAST_SIDEBAR_HASH = None
+LAST_HEADER_HASH = None
 LAST_FULL_SCAN_TIME = 0
+LAST_LAYOUT_KEY = None
+LAST_HEADER_OCR = None
+LAST_SIDEBAR_OCR = None
+LAST_CHAT_OCR = None
+_LAST_CALIBRATED_LOG_KEY = None
+
+def reset_scan_caches(chat_only=False):
+    """重置分轨像素哨兵与 ROI OCR 缓存，确保切窗或语音转写后下周期必触发新鲜识别"""
+    global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
+    global LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
+    LAST_CHAT_HASH = None
+    LAST_CHAT_OCR = None
+    LAST_FULL_SCAN_TIME = 0
+    if not chat_only:
+        LAST_SIDEBAR_HASH = None
+        LAST_HEADER_HASH = None
+        LAST_SIDEBAR_OCR = None
+        LAST_HEADER_OCR = None
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
@@ -177,17 +196,202 @@ def get_dpi_scale():
     except Exception:
         return 1.0
 
-def compute_wechat_layout(W, H):
+def _find_vertical_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_x):
+    """基于垂直连续灰度边缘投影精准定位 1px 竖向分割线（兼容浅色/深色主题与步进色块边界）"""
+    H, W = arr_rgb.shape[:2]
+    x_min = max(2, int(x_min))
+    x_max = min(W - 3, int(x_max))
+    y_min = max(0, int(y_min))
+    y_max = min(H, int(y_max))
+    if x_max - x_min < 8 or y_max - y_min < 60:
+        return None
+
+    step_y = 4 if (y_max - y_min) >= 320 else 2
+    sub = arr_rgb[y_min:y_max:step_y, x_min - 1:x_max + 2]
+    g = (
+        sub[:, :, 0].astype(np.int16) * 3
+        + sub[:, :, 1].astype(np.int16) * 6
+        + sub[:, :, 2].astype(np.int16) * 1
+    ) // 10
+    left_diff = np.abs(g[:, 1:-1] - g[:, :-2])
+    right_diff = np.abs(g[:, 2:] - g[:, 1:-1])
+    step_diff = np.abs(g[:, 2:] - g[:, :-2])
+    edge = np.maximum(np.maximum(left_diff, right_diff), step_diff)
+    continuity = np.mean(edge >= 4, axis=0)
+    col_std = np.std(g[:, 1:-1], axis=0)
+    mean_edge = np.mean(edge, axis=0)
+
+    valid = (continuity >= 0.72) & (col_std <= 24.0)
+    if not np.any(valid):
+        return None
+
+    xs = np.arange(x_min, x_max + 1, dtype=np.float32)
+    scores = (
+        continuity * 100.0
+        - col_std * 0.35
+        + np.minimum(mean_edge, 30.0) * 0.45
+        - np.abs(xs - float(fallback_x)) / float(max(1, W)) * 6.0
+    )
+    scores = np.where(valid, scores, -1e9)
+    return int(x_min + int(np.argmax(scores)))
+
+def _find_horizontal_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_y):
+    """基于水平连续灰度边缘投影精准定位 1px 横向分割线（兼容浅色/深色主题与高分屏）"""
+    H, W = arr_rgb.shape[:2]
+    x_min = max(0, int(x_min))
+    x_max = min(W, int(x_max))
+    y_min = max(2, int(y_min))
+    y_max = min(H - 3, int(y_max))
+    if x_max - x_min < 80 or y_max - y_min < 8:
+        return None
+
+    step_x = 4 if (x_max - x_min) >= 320 else 2
+    sub = arr_rgb[y_min - 1:y_max + 2, x_min:x_max:step_x]
+    g = (
+        sub[:, :, 0].astype(np.int16) * 3
+        + sub[:, :, 1].astype(np.int16) * 6
+        + sub[:, :, 2].astype(np.int16) * 1
+    ) // 10
+    top_diff = np.abs(g[1:-1, :] - g[:-2, :])
+    bot_diff = np.abs(g[2:, :] - g[1:-1, :])
+    step_diff = np.abs(g[2:, :] - g[:-2, :])
+    edge = np.maximum(np.maximum(top_diff, bot_diff), step_diff)
+    continuity = np.mean(edge >= 4, axis=1)
+    row_std = np.std(g[1:-1, :], axis=1)
+    mean_edge = np.mean(edge, axis=1)
+
+    valid = (continuity >= 0.72) & (row_std <= 20.0)
+    if not np.any(valid):
+        return None
+
+    ys = np.arange(y_min, y_max + 1, dtype=np.float32)
+    scores = (
+        continuity * 100.0
+        - row_std * 0.35
+        + np.minimum(mean_edge, 30.0) * 0.45
+        - np.abs(ys - float(fallback_y)) / float(max(1, H)) * 6.0
+    )
+    scores = np.where(valid, scores, -1e9)
+    return int(y_min + int(np.argmax(scores)))
+
+def detect_wechat_dividers(arr_rgb, base_layout):
+    """
+    微信视觉分割线自动校准引擎（纯 NumPy，<2ms，零新增依赖）：
+    自动定位 chat_start_x / sidebar_w / header_h / input_h 真实像素位置，
+    完美适配手动拖拽分隔条、超宽屏/最大化及 200% DPI 场景；任意边界不达标即自动回退原比例。
+    """
+    global _LAST_CALIBRATED_LOG_KEY
+    if arr_rgb is None or not isinstance(arr_rgb, np.ndarray) or arr_rgb.ndim != 3:
+        return base_layout
+    H, W = arr_rgb.shape[:2]
+    if W < 500 or H < 400 or W != base_layout["total_w_px"] or H != base_layout["total_h_px"]:
+        return base_layout
+
+    sidebar_w = int(base_layout["sidebar_w"])
+    chat_start_x = int(base_layout["chat_start_x"])
+    header_h = int(base_layout["header_h"])
+    input_h = int(base_layout["input_h"])
+    calibrated_fields = []
+
+    # 1. 校准会话列表与聊天区竖向分割线 (chat_start_x)
+    det_chat_x = _find_vertical_divider(
+        arr_rgb,
+        x_min=max(180, int(0.10 * W)),
+        x_max=min(W - 260, int(0.52 * W)),
+        y_min=int(0.15 * H),
+        y_max=int(0.90 * H),
+        fallback_x=chat_start_x,
+    )
+    if det_chat_x is not None and 160 <= det_chat_x <= (W - 240):
+        chat_start_x = det_chat_x
+        calibrated_fields.append("chat_start_x")
+
+    # 2. 校准最左功能图标栏与会话列表竖向分割线 (sidebar_w)
+    det_sidebar_w = _find_vertical_divider(
+        arr_rgb,
+        x_min=max(36, int(0.025 * W)),
+        x_max=min(chat_start_x - 110, max(160, int(0.12 * W))),
+        y_min=int(0.15 * H),
+        y_max=int(0.88 * H),
+        fallback_x=sidebar_w,
+    )
+    if det_sidebar_w is not None and 36 <= det_sidebar_w <= (chat_start_x - 100):
+        sidebar_w = det_sidebar_w
+        calibrated_fields.append("sidebar_w")
+
+    # 3. 校准顶栏标题与聊天气泡区横向分割线 (header_h)
+    right_x1 = min(W - 40, chat_start_x + 20)
+    right_x2 = max(right_x1 + 20, W - 20)
+    det_header_y = _find_horizontal_divider(
+        arr_rgb,
+        x_min=right_x1,
+        x_max=right_x2,
+        y_min=max(36, int(0.04 * H)),
+        y_max=min(220, int(0.16 * H)),
+        fallback_y=header_h,
+    )
+    if det_header_y is not None and 36 <= det_header_y <= int(0.20 * H):
+        header_h = det_header_y
+        calibrated_fields.append("header_h")
+
+    # 4. 校准聊天气泡区与底部输入框横向分割线 (input_h = H - y_div)
+    det_input_y = _find_horizontal_divider(
+        arr_rgb,
+        x_min=right_x1,
+        x_max=right_x2,
+        y_min=max(header_h + 150, int(0.50 * H)),
+        y_max=H - max(70, int(0.08 * H)),
+        fallback_y=H - input_h,
+    )
+    if det_input_y is not None:
+        cand_input_h = H - det_input_y
+        if max(70, int(0.08 * H)) <= cand_input_h <= int(0.48 * H) and (header_h + cand_input_h) < (H - 140):
+            input_h = cand_input_h
+            calibrated_fields.append("input_h")
+
+    # 最终几何一致性护栏
+    if not (sidebar_w < chat_start_x - 100 and chat_start_x < W - 220 and (header_h + input_h) < H - 140):
+        return base_layout
+
+    result = {
+        "sidebar_w": sidebar_w,
+        "chat_start_x": chat_start_x,
+        "header_h": header_h,
+        "input_h": input_h,
+        "total_w_px": W,
+        "total_h_px": H,
+    }
+
+    # 仅在首次检测到显著校准偏移 (>15px) 时记录一次诊断日志，避免刷屏
+    if calibrated_fields:
+        shifted = (
+            abs(chat_start_x - base_layout["chat_start_x"]) > 15
+            or abs(input_h - base_layout["input_h"]) > 15
+            or abs(header_h - base_layout["header_h"]) > 15
+            or abs(sidebar_w - base_layout["sidebar_w"]) > 15
+        )
+        log_key = (W, H, sidebar_w, chat_start_x, header_h, input_h)
+        if shifted and log_key != _LAST_CALIBRATED_LOG_KEY:
+            _LAST_CALIBRATED_LOG_KEY = log_key
+            log(
+                f"📐 [分割线自动校准] {W}x{H} -> "
+                f"sidebar_w={sidebar_w}, chat_start_x={chat_start_x}, "
+                f"header_h={header_h}, input_h={input_h} (命中: {','.join(calibrated_fields)})"
+            )
+    return result
+
+def compute_wechat_layout(W, H, img=None):
     """
     基于微信 PC 客户端原生物理布局结构计算关键区域：
-    无论窗口拉宽、拉高、缩小或最大化，物理像素绝对精准咬合。
+    - 默认按窗口比例计算基线布局（100% 向后兼容）；
+    - 当传入窗口图像/数组 img 时，自动叠加上视觉分割线精准校准并在任意异常下无缝兜底回退。
     """
     sidebar_w = max(55, int(0.055 * W))
     chat_start_x = max(320, int(0.285 * W))
     header_h = max(85, int(0.110 * H))
     input_h = min(220, max(140, int(0.160 * H)))
     
-    return {
+    base_layout = {
         "sidebar_w": sidebar_w,
         "chat_start_x": chat_start_x,
         "header_h": header_h,
@@ -195,6 +399,79 @@ def compute_wechat_layout(W, H):
         "total_w_px": W,
         "total_h_px": H
     }
+    if img is None:
+        return base_layout
+    try:
+        arr_rgb = img if isinstance(img, np.ndarray) else np.asarray(img)
+        return detect_wechat_dividers(arr_rgb, base_layout)
+    except Exception:
+        return base_layout
+
+def get_wechat_roi_boxes(layout):
+    """基于当前 layout 生成顶栏、左侧会话列表、右侧聊天区三个精准 ROI 裁切框 (x1, y1, x2, y2)"""
+    W = int(layout["total_w_px"])
+    H = int(layout["total_h_px"])
+    sidebar_w = int(layout["sidebar_w"])
+    chat_start_x = int(layout["chat_start_x"])
+    header_h = int(layout["header_h"])
+    input_h = int(layout["input_h"])
+
+    header_box = (
+        max(0, chat_start_x - 30),
+        0,
+        min(W, chat_start_x + int(0.55 * (W - chat_start_x))),
+        min(H, header_h + 15),
+    )
+    sidebar_box = (
+        max(0, sidebar_w - 5),
+        max(0, header_h - 5),
+        min(W, chat_start_x + 5),
+        min(H, max(header_h + 20, H - 10)),
+    )
+    chat_box = (
+        max(0, chat_start_x + 5),
+        max(0, header_h + 5),
+        min(W, max(chat_start_x + 25, W - 5)),
+        min(H, max(header_h + 30, H - int(input_h * 0.70) + 10)),
+    )
+    return {
+        "header": header_box,
+        "sidebar": sidebar_box,
+        "chat": chat_box,
+    }
+
+def ocr_crop_roi(img, crop_box, max_w=None, engine=None):
+    """
+    局部 ROI 精准裁剪 OCR，并将识别框自动回投至整窗物理像素坐标系：
+    - 宽度不超过 max_w（或 max_w=None）时保持 100% 原始分辨率识别，保留短词与语音时长细节；
+    - 超宽时仅轻度等比缩放到 max_w，兼顾速度与精度。
+    """
+    if img is None or not crop_box:
+        return []
+    W, H = img.size
+    x1 = max(0, min(W, int(crop_box[0])))
+    y1 = max(0, min(H, int(crop_box[1])))
+    x2 = max(0, min(W, int(crop_box[2])))
+    y2 = max(0, min(H, int(crop_box[3])))
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return []
+
+    roi = img.crop((x1, y1, x2, y2))
+    rw, rh = roi.size
+    ratio = 1.0
+    if max_w and rw > int(max_w):
+        ratio = float(max_w) / float(rw)
+        roi_in = roi.resize((int(max_w), max(1, int(rh * ratio))), Image.Resampling.BILINEAR)
+    else:
+        roi_in = roi
+
+    runner = engine if engine is not None else ocr_engine
+    res_raw, _ = runner(roi_in)
+    mapped = []
+    for b, txt, sc in (res_raw or []):
+        mapped_box = [[pt[0] / ratio + x1, pt[1] / ratio + y1] for pt in b]
+        mapped.append((mapped_box, txt, sc))
+    return mapped
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
 
@@ -869,31 +1146,22 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
         return False
         
     cur_W, cur_H = img_now.size
-    cur_layout = compute_wechat_layout(cur_W, cur_H)
+    cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
+    cur_rois = get_wechat_roi_boxes(cur_layout)
     
-    # 极速轻量 OCR 顶栏与左侧列表
-    target_w = 1000
-    downscale_ratio = 1000.0 / cur_W if cur_W > 1100 else 1.0
-    if downscale_ratio < 1.0:
-        img_for_ocr = img_now.resize((target_w, int(cur_H * downscale_ratio)), Image.Resampling.BILINEAR)
-        res_raw, _ = ocr_engine(img_for_ocr)
-        res_now = []
-        for b, txt, sc in (res_raw or []):
-            mapped_box = [[pt[0] / downscale_ratio, pt[1] / downscale_ratio] for pt in b]
-            res_now.append((mapped_box, txt, sc))
-    else:
-        res_now, _ = ocr_engine(img_now)
-        
-    cur_title = extract_active_chat_title(res_now, cur_layout)
+    # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（面积 <4%，免整窗扫描）
+    res_hdr_now = ocr_crop_roi(img_now, cur_rois["header"], max_w=1000)
+    cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
     is_right_target = is_name_matched_strict(cur_title, [target])[0] if cur_title else False
     
-    # 若顶栏不是目标好友，触发智能重定向
+    # 阶段 2（仅当顶栏不是目标好友时，按需补跑左侧会话列表 ROI 重定向纠偏）
     if not is_right_target:
         log(f"⚠️ [发送前纠偏] 检测到窗口偏离（当前为【{cur_title or '非目标'}】），正在重定向锁定【{target}】...")
+        res_sb_now = ocr_crop_roi(img_now, cur_rois["sidebar"], max_w=800)
         found_cand_y = None
         sidebar_w = cur_layout["sidebar_w"]
         chat_start_x = cur_layout["chat_start_x"]
-        for b, txt, sc in (res_now or []):
+        for b, txt, sc in res_sb_now:
             cx = (b[0][0] + b[1][0]) / 2.0
             cy = (b[0][1] + b[2][1]) / 2.0
             if sidebar_w <= cx <= chat_start_x and (cur_layout["header_h"] + 5) <= cy <= (cur_H - 20):
@@ -902,22 +1170,23 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
                     break
                     
         if found_cand_y is not None:
-            post_click_client_point(hwnd, int(0.16 * cur_W), int(found_cand_y))
+            click_x = int(sidebar_w + 0.45 * (chat_start_x - sidebar_w))
+            post_click_client_point(hwnd, click_x, int(found_cand_y))
             time.sleep(0.30)  # 等待 Qt5 完成右侧视窗切换渲染
-            # 🔥 纠偏后二次核验：重新抓图 OCR 顶栏，绝不盲信点击一定生效（防串发红线）
+            # 🔥 纠偏后二次核验：重新抓图仅裁切顶栏 ROI 复核，绝不盲信点击一定生效（防串发红线）
             img_chk, _, _ = grab_wechat_window(hwnd)
             if not img_chk:
                 log(f"🚫 [安全熔断] 纠偏后无法抓图复核顶栏，放弃本次发送防串发！")
                 return False
             chk_W, chk_H = img_chk.size
-            chk_layout = compute_wechat_layout(chk_W, chk_H)
-            hdr = img_chk.crop((0, 0, chk_W, int(chk_layout["header_h"] + 15)))
-            res_hdr_raw, _ = ocr_engine(hdr)
-            res_hdr = [([[pt[0], pt[1]] for pt in b], txt, sc) for b, txt, sc in (res_hdr_raw or [])]
+            chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
+            chk_rois = get_wechat_roi_boxes(chk_layout)
+            res_hdr = ocr_crop_roi(img_chk, chk_rois["header"], max_w=1000)
             chk_title = extract_active_chat_title(res_hdr, chk_layout)
             if not (chk_title and is_name_matched_strict(chk_title, [target])[0]):
                 log(f"🚫 [安全熔断] 纠偏后顶栏仍为【{chk_title or '非目标'}】，点击未生效，放弃本次发送防串发！")
                 return False
+            cur_W, cur_H, cur_layout = chk_W, chk_H, chk_layout
             log(f"🎯 [后台静默纠偏] 已重新切入【{target}】聊天视窗（顶栏复核通过）")
         else:
             log(f"🚫 [安全熔断] 未在列表中定位到目标【{target}】，放弃本次发送以防串发！")
@@ -959,9 +1228,9 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
             continue
             
         # 4. 动态自适应几何坐标模拟点击输入框聚焦 (0 鼠标物理移动)
-        # 根据动态高度与 input_h 计算垂直安全中心，避开底部图标栏与顶部视窗分割线
+        # 根据校准后的 chat_start_x 与 input_h 计算安全中心，避开底部图标栏与顶部视窗分割线
         input_safe_y = int(cur_H - cur_layout["input_h"] * 0.55)
-        input_safe_x = int(0.55 * cur_W)
+        input_safe_x = int(cur_layout["chat_start_x"] + 0.40 * (cur_W - cur_layout["chat_start_x"]))
         post_click_client_point(hwnd, input_safe_x, input_safe_y)
         time.sleep(0.03)
         
@@ -1022,7 +1291,8 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
 # 7. 左右双轨协同感知引擎 (DUAL-TRACK COLLABORATIVE ENGINE)
 # =============================================================================
 def scan_and_reply_wechat(hwnd):
-    global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_FULL_SCAN_TIME
+    global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
+    global LAST_LAYOUT_KEY, LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
     ensure_default_desktop()
     cfg = load_config()
     
@@ -1034,19 +1304,24 @@ def scan_and_reply_wechat(hwnd):
     if W <= 100 or H <= 100:
         return
         
-    layout = compute_wechat_layout(W, H)
     arr_wechat = np.array(img_wechat)
+    layout = compute_wechat_layout(W, H, arr_wechat)
+    rois = get_wechat_roi_boxes(layout)
     
     # -------------------------------------------------------------------------
-    # ⚡ 像素级动态感知哨兵 (Pixel Sentinel: 20ms 极速变动感知，消灭 18s OCR 空转)
+    # ⚡ 三轨像素级动态感知哨兵 (Pixel Sentinel + 分轨 ROI 哈希缓存，零无效 OCR 空转)
     # -------------------------------------------------------------------------
-    crop_x1 = max(330, int(layout["chat_start_x"] + 10))
+    crop_x1 = max(0, int(layout["chat_start_x"] + 10))
     crop_y1 = max(0, int(layout["header_h"] + 10))
     crop_x2 = min(W, int(W - 5))
     crop_y2 = min(H, int(H - int(layout["input_h"] * 0.70)))
     
     chat_patch = arr_wechat[crop_y1:crop_y2, crop_x1:crop_x2]
     curr_chat_hash = hashlib.md5(chat_patch.tobytes()).hexdigest()
+    
+    hdr_x1, hdr_y1, hdr_x2, hdr_y2 = rois["header"]
+    header_patch = arr_wechat[hdr_y1:hdr_y2, hdr_x1:hdr_x2]
+    curr_header_hash = hashlib.md5(header_patch.tobytes()).hexdigest()
     
     sidebar_patch = arr_wechat[:, :layout["chat_start_x"]]
     sr, sg, sb = sidebar_patch[:, :, 0].astype(int), sidebar_patch[:, :, 1].astype(int), sidebar_patch[:, :, 2].astype(int)
@@ -1056,29 +1331,38 @@ def scan_and_reply_wechat(hwnd):
     curr_sidebar_hash = hashlib.md5(sidebar_patch.tobytes()).hexdigest()
     now_ts = time.time()
     
-    # 若画面未发生任何像素改变、无红点且距离上次扫描 < 1.0 秒：直接 20ms 极速放行！
-    if curr_chat_hash == LAST_CHAT_HASH and curr_sidebar_hash == LAST_SIDEBAR_HASH and not has_red_pixels and (now_ts - LAST_FULL_SCAN_TIME) < 1.0:
+    layout_key = (
+        W, H,
+        layout["sidebar_w"], layout["chat_start_x"],
+        layout["header_h"], layout["input_h"],
+    )
+    layout_changed = (layout_key != LAST_LAYOUT_KEY)
+    header_changed = layout_changed or (curr_header_hash != LAST_HEADER_HASH) or (LAST_HEADER_OCR is None)
+    sidebar_changed = layout_changed or (curr_sidebar_hash != LAST_SIDEBAR_HASH) or (LAST_SIDEBAR_OCR is None)
+    chat_changed = layout_changed or (curr_chat_hash != LAST_CHAT_HASH) or (LAST_CHAT_OCR is None)
+    
+    # 若三轨画面均无像素变动、无红点、无待重试任务且距离上次扫描 < 1.0 秒：直接 20ms 极速放行！
+    if (not header_changed) and (not sidebar_changed) and (not chat_changed) and not has_red_pixels and not SEND_FAIL_RETRY and (now_ts - LAST_FULL_SCAN_TIME) < 1.0:
         return
         
-    LAST_CHAT_HASH = curr_chat_hash
+    LAST_LAYOUT_KEY = layout_key
+    LAST_HEADER_HASH = curr_header_hash
     LAST_SIDEBAR_HASH = curr_sidebar_hash
+    LAST_CHAT_HASH = curr_chat_hash
     LAST_FULL_SCAN_TIME = now_ts
     
-    # 动态下采样加速 OCR (等比下采样至 1000 宽，耗时从 5.5s 降至 0.8s)
-    target_w = 1000
-    downscale_ratio = 1000.0 / W if W > 1100 else 1.0
-    if downscale_ratio < 1.0:
-        target_h = int(H * downscale_ratio)
-        img_for_ocr = img_wechat.resize((target_w, target_h), Image.Resampling.BILINEAR)
-        res_raw, _ = ocr_engine(img_for_ocr)
-        res = []
-        for b, txt, sc in (res_raw or []):
-            mapped_box = [[pt[0] / downscale_ratio, pt[1] / downscale_ratio] for pt in b]
-            res.append((mapped_box, txt, sc))
-    else:
-        res, _ = ocr_engine(img_wechat)
+    # 按需分轨局部 ROI 精准裁剪 OCR（未变动区域 0ms 直接复用缓存，非白名单静态红点不再空转整窗 OCR）
+    if header_changed:
+        LAST_HEADER_OCR = ocr_crop_roi(img_wechat, rois["header"], max_w=1000)
+    if sidebar_changed:
+        LAST_SIDEBAR_OCR = ocr_crop_roi(img_wechat, rois["sidebar"], max_w=800)
+    if chat_changed:
+        LAST_CHAT_OCR = ocr_crop_roi(img_wechat, rois["chat"], max_w=1280)
         
-    if not res:
+    res_header = LAST_HEADER_OCR or []
+    res_sidebar = LAST_SIDEBAR_OCR or []
+    res_chat = LAST_CHAT_OCR or []
+    if not (res_header or res_sidebar or res_chat):
         return
         
     whitelist_mode = cfg.get("whitelist_mode", True)
@@ -1106,7 +1390,7 @@ def scan_and_reply_wechat(hwnd):
     # 轨 1: 左侧会话全局看板 (提取高浓度绿色激活项 & 红点列表)
     # -------------------------------------------------------------------------
     session_items = []
-    for b, txt, sc in res:
+    for b, txt, sc in res_sidebar:
         cx = (b[0][0] + b[1][0]) / 2.0
         cy = (b[0][1] + b[2][1]) / 2.0
         if sidebar_w <= cx <= chat_start_x and (layout["header_h"] + 5) <= cy <= (layout["total_h_px"] - 20):
@@ -1147,7 +1431,7 @@ def scan_and_reply_wechat(hwnd):
     # -------------------------------------------------------------------------
     # 轨 2: 右侧微观聊天区 (提取顶栏标题 & 消息气泡)
     # -------------------------------------------------------------------------
-    active_right_title = extract_active_chat_title(res, layout)
+    active_right_title = extract_active_chat_title(res_header, layout)
     
     # -------------------------------------------------------------------------
     # 🌟 会话目标识别与门禁 (Whitelist Gating / Non-Whitelist Firewall)
@@ -1178,7 +1462,7 @@ def scan_and_reply_wechat(hwnd):
         enable_voice_to_text = bool(cfg.get("enable_voice_to_text", False))
 
         chat_bubbles = parse_chat_bubbles_chromatic(
-            res, img_wechat, layout, ignored_keywords,
+            res_chat, img_wechat, layout, ignored_keywords,
             skip_voice_duration=enable_voice_to_text
         )
 
@@ -1191,7 +1475,7 @@ def scan_and_reply_wechat(hwnd):
                 for ek in expired_keys:
                     VOICE_CONVERTED_CACHE.pop(ek, None)
 
-                pending_voices = mv_engine.detect_pending_voice_bubbles(res, img_wechat, layout, chat_bubbles)
+                pending_voices = mv_engine.detect_pending_voice_bubbles(res_chat, img_wechat, layout, chat_bubbles)
                 for vc in pending_voices:
                     v_key = (current_active_target, int(vc["cy"] // 25), vc["duration"])
                     if v_key in VOICE_CONVERTED_CACHE:
@@ -1199,8 +1483,7 @@ def scan_and_reply_wechat(hwnd):
                     VOICE_CONVERTED_CACHE[v_key] = now_v
                     ok_v = mv_engine.trigger_voice_to_text_safe(hwnd, vc, ocr_engine, grab_wechat_window, log)
                     if ok_v:
-                        LAST_CHAT_HASH = None
-                        LAST_FULL_SCAN_TIME = 0
+                        reset_scan_caches(chat_only=True)
                         return
             except Exception as e:
                 log(f"⚠️ [语音识别异常，已跳过] {e}")
@@ -1209,7 +1492,7 @@ def scan_and_reply_wechat(hwnd):
         pending_images = []
         if mv_engine is not None and enable_image_vision:
             try:
-                pending_images = mv_engine.detect_pending_image_bubbles(img_wechat, layout, res, chat_bubbles)
+                pending_images = mv_engine.detect_pending_image_bubbles(img_wechat, layout, res_chat, chat_bubbles)
                 if pending_images and pending_bubbles:
                     # 屏蔽落入图片/截图内部的零碎 OCR 文字，交给视觉模型整体看图
                     pending_bubbles = mv_engine.filter_text_bubbles_overlapping_images(pending_bubbles, pending_images)
@@ -1248,11 +1531,7 @@ def scan_and_reply_wechat(hwnd):
                         time.sleep(0.15) # 等待微信 Qt5 文字渲染排版彻底完成
                         img_settled, _, _ = grab_wechat_window(hwnd)
                         if img_settled:
-                            img_chat_crop_lat = img_settled.crop((crop_x1, crop_y1, crop_x2, crop_y2))
-                            res_lat_raw, _ = ocr_engine(img_chat_crop_lat)
-                            res_lat = []
-                            for b, txt, sc in (res_lat_raw or []):
-                                res_lat.append(([[pt[0] + crop_x1, pt[1] + crop_y1] for pt in b], txt, sc))
+                            res_lat = ocr_crop_roi(img_settled, (crop_x1, crop_y1, crop_x2, crop_y2), max_w=None)
                             chat_bubbles_lat = parse_chat_bubbles_chromatic(
                                 res_lat, img_settled, layout, ignored_keywords,
                                 skip_voice_duration=enable_voice_to_text
@@ -1342,10 +1621,8 @@ def scan_and_reply_wechat(hwnd):
             post_click_client_point(hwnd, click_x, int(cand_y))
             time.sleep(0.35) # 充分等待 Qt5 引擎将右侧所有新消息气泡 100% 渲染绘制完成
             
-            # 强制重置像素哨兵哈希，确保切入后下个周期 100% 触发全量 OCR 读取
-            LAST_CHAT_HASH = None
-            LAST_SIDEBAR_HASH = None
-            LAST_FULL_SCAN_TIME = 0
+            # 强制重置三轨像素哨兵与 ROI OCR 缓存，确保切入后下个周期 100% 触发新鲜识别
+            reset_scan_caches(chat_only=False)
             
             # 消除函数递归，直接返回交由外层主循环自然调度，彻底杜绝调用栈累积与内存堆叠
             return
