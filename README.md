@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License">
+    <img src="https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square" alt="License">
   </a>
 </p>
 
@@ -141,7 +141,7 @@ WeChat-AI-AutoReply/
 ├── .env.example                  # 环境变量配置模板
 ├── requirements.txt              # Python 依赖清单
 ├── .gitignore                    # 工业级排除规则 (严防私密配置、知识库与日志外泄)
-├── LICENSE                       # Apache-2.0 开源许可证
+├── LICENSE                       # GNU GPL-3.0 开源许可证
 └── README.md                     # 项目说明文档
 ```
 
@@ -157,4 +157,4 @@ WeChat-AI-AutoReply/
 
 ## 📄 开源许可证 (License)
 
-本项目基于 [Apache License 2.0](LICENSE) 许可协议开源。
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 许可协议开源。
