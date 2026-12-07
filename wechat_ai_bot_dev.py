@@ -929,33 +929,81 @@ def clean_ai_reply(reply):
         reply = reply[1:-1].strip()
     return reply
 
+def resolve_friend_persona(cfg, sender):
+    """按好友备注名解析千人千面专属人设，支持去空格/忽略大小写容错及「默认」兜底。"""
+    fp = cfg.get("friend_personas")
+    if not isinstance(fp, dict) or not fp:
+        return "", None, False
+
+    target = str(sender or "").strip()
+    if target:
+        # 1. 精确匹配
+        val = fp.get(target)
+        if isinstance(val, str) and val.strip():
+            return val.strip(), target, False
+        # 2. 去首尾空格匹配
+        for k, v in fp.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() == target and v.strip():
+                return v.strip(), k.strip(), False
+        # 3. 忽略大小写匹配（兼容英文备注/昵称大小写差异）
+        target_low = target.lower()
+        for k, v in fp.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip().lower() == target_low and v.strip():
+                return v.strip(), k.strip(), False
+
+    # 4. 兜底匹配「默认」键
+    for k, v in fp.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() == "默认" and v.strip():
+            return v.strip(), "默认", True
+
+    return "", None, False
+
 def generate_ai_reply(sender, message_content, images=None):
     cfg = load_config()
     now_time = time.strftime("%H:%M")
-    
+
     custom_prompt = (cfg.get("system_prompt") or "").strip()
-    persona_desc = ((cfg.get("friend_personas") or {}).get(sender) or "").strip()
-    
+    persona_desc, matched_key, is_default_fallback = resolve_friend_persona(cfg, sender)
+
+    output_rule = (
+        "【微信输出底线】：只输出最终发给对方的一段自然微信口语；"
+        "禁止括号心理或动作描写，禁止 Markdown 符号与分点列表，禁止透露 AI 或机器人身份。"
+    )
+
+    if persona_desc and not is_default_fallback:
+        log(f"🎭 [千人千面] 已为【{sender}】命中专属人设（键：{matched_key}）")
+    elif persona_desc and is_default_fallback:
+        log(f"🎭 [千人千面] 好友【{sender}】未单独配置，已回落【默认】人设")
+
     if custom_prompt:
-        if persona_desc:
+        if persona_desc and not is_default_fallback:
             system_prompt = (
                 f"{custom_prompt}\n"
                 f"【当前互动好友】：好友【{sender}】，当前时间{now_time}。\n"
-                f"【该好友专属人设】：{persona_desc}\n"
-                f"【对话规则】：直接输出发给对方的一句中文，口语化自然、简练得体。严禁括号描写心理活动，严禁透露AI身份。"
+                f"【该好友专属人设（最高优先级）】：{persona_desc}\n"
+                f"【优先级规则】：若上述【该好友专属人设】的称呼、关系定位或语气风格与前文全局人设存在冲突，"
+                f"必须严格以【该好友专属人设】为准覆盖执行，仅继承通用的去AI味与防暴露底线。\n"
+                f"{output_rule}"
+            )
+        elif persona_desc and is_default_fallback:
+            system_prompt = (
+                f"{custom_prompt}\n"
+                f"【当前互动好友】：好友【{sender}】，当前时间{now_time}。\n"
+                f"【默认好友人设补充】：{persona_desc}\n"
+                f"{output_rule}"
             )
         else:
             system_prompt = (
                 f"{custom_prompt}\n"
                 f"【当前互动好友】：好友【{sender}】，当前时间{now_time}。\n"
-                f"【对话规则】：直接输出发给对方的一句中文，口语化自然、简练得体。严禁括号描写心理活动，严禁透露AI身份。"
+                f"{output_rule}"
             )
     else:
-        fallback_persona = persona_desc or "幽默风趣、随和自然的真实好友"
+        fallback_persona = persona_desc or "自然随和、有来有回的真人微信好友"
         system_prompt = (
-            f"你现在是微信账号的主人本人（真实真人），正在微信上与好友【{sender}】聊天。当前时间是{now_time}。\n"
+            f"你就是微信账号的主人本人（真实真人），正在用手机与好友【{sender}】微信聊天，当前时间{now_time}。\n"
             f"【专属人设风格】：{fallback_persona}\n"
-            f"【对话规则】：直接输出发给对方的一句中文，口语化自然、简练得体。严禁括号描写心理活动，严禁透露AI身份。"
+            f"{output_rule}"
         )
     
     # 个人知识库检索增强（热加载、全程异常兜底，不影响原有稳定回复链路）
