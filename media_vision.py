@@ -10,10 +10,43 @@ from collections import deque
 import numpy as np
 from PIL import Image, ImageGrab
 
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
+
+# 显式声明 64 位安全的 Win32 原型，避免 HANDLE/HWND/HDC/HBITMAP 截断
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_ssize_t]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.GetWindowDC.argtypes = [wintypes.HWND]
+user32.GetWindowDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+user32.PrintWindow.restype = wintypes.BOOL
+
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
 
 # 匹配微信语音气泡时长文字，如: 3"  12"  5”  8''  15′
 VOICE_DURATION_RE = re.compile(r'^\s*(\d{1,2})\s*["”\'’″′]{1,2}\s*$')
@@ -40,10 +73,16 @@ def compute_image_perceptual_hash(pil_img):
 
 
 def encode_pil_to_data_url(pil_img, max_side=768, quality=85):
-    """将 PIL 图像等比缩放并压缩为标准 data:image/jpeg;base64,... 字符串"""
+    """将 PIL 图像等比缩放并压缩为标准 data:image/jpeg;base64,... 字符串（透明图先铺白底防黑字变全黑）"""
     if pil_img is None:
         return "", ""
-    img = pil_img.convert("RGB")
+    if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+        rgba = pil_img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        img = bg
+    else:
+        img = pil_img.convert("RGB")
     w, h = img.size
     if max(w, h) > max_side:
         ratio = max_side / float(max(w, h))
@@ -51,7 +90,7 @@ def encode_pil_to_data_url(pil_img, max_side=768, quality=85):
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    img_hash = compute_image_perceptual_hash(pil_img)
+    img_hash = compute_image_perceptual_hash(img)
     return f"data:image/jpeg;base64,{b64}", img_hash
 
 
@@ -153,8 +192,10 @@ def detect_pending_image_bubbles(img_wechat, layout, ocr_res, chat_bubbles, max_
     在最后一条我方绿底气泡下方，精准检测好友发来的未回复图片/大表情包缩略图。
     返回: [{"box": (x1,y1,x2,y2), "data_url": str, "img_hash": str, "w": int, "h": int}, ...]
     """
-    if img_wechat is None:
+    if img_wechat is None or max_images is None or int(max_images) <= 0:
         return []
+    if img_wechat.mode != "RGB":
+        img_wechat = img_wechat.convert("RGB")
     W, H = img_wechat.size
     chat_start_x = int(layout["chat_start_x"])
     input_h = int(layout["input_h"])
@@ -405,12 +446,13 @@ def detect_pending_voice_bubbles(ocr_res, img_wechat, layout, chat_bubbles):
             if not re.match(r'^\d{1,2}:\d{2}$', c_clean):
                 left_other_ys.append((cy, c_clean))
 
-    # 若语音气泡下方 18~95px 内已经紧跟了一段非语音文本（大概率是已展开的转写框），跳过
+    # 若语音气泡下方 18~54px 内紧贴了一段非语音文本（微信原生已展开转写框），跳过；
+    # 避免将 60px+ 下方好友另发的普通文字气泡误判为已转写
     pending = []
     for vc in voice_cands:
         already_transcribed = False
         for oy, otxt in left_other_ys:
-            if 18 <= (oy - vc["cy"]) <= 95 and len(otxt) >= 2:
+            if 18 <= (oy - vc["cy"]) <= 54 and len(otxt) >= 2:
                 already_transcribed = True
                 break
         if not already_transcribed:
@@ -473,13 +515,13 @@ def _find_wechat_popup_menus(main_hwnd):
 
 def _grab_small_window(hwnd, w, h, rect):
     """优先 PrintWindow 离屏抓取右键菜单，黑屏且在屏幕内时自动回退 ImageGrab"""
-    hwnd_dc = mfc_dc = save_bmp = None
+    hwnd_dc = mfc_dc = save_bmp = old_bmp = None
     img = None
     try:
         hwnd_dc = user32.GetWindowDC(hwnd)
         mfc_dc = gdi32.CreateCompatibleDC(hwnd_dc)
         save_bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
-        gdi32.SelectObject(mfc_dc, save_bmp)
+        old_bmp = gdi32.SelectObject(mfc_dc, save_bmp)
         res = user32.PrintWindow(hwnd, mfc_dc, 2) or user32.PrintWindow(hwnd, mfc_dc, 0)
         if res:
             class BITMAPINFOHEADER(ctypes.Structure):
@@ -503,6 +545,8 @@ def _grab_small_window(hwnd, w, h, rect):
     except Exception:
         img = None
     finally:
+        if old_bmp and mfc_dc:
+            gdi32.SelectObject(mfc_dc, old_bmp)
         if save_bmp:
             gdi32.DeleteObject(save_bmp)
         if mfc_dc:
@@ -544,12 +588,16 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
         patch_b = np.array(img_before)[max(0, cy + 12):min(H, cy + 110), max(0, cx - 40):min(W, cx + 280)]
         before_hash = hashlib.md5(patch_b.tobytes()).hexdigest()
 
+    # 右键前先快照已存在的同 PID 小窗，避免误触/误关名片或通话浮窗
+    pre_menu_hwnds = {m[0] for m in _find_wechat_popup_menus(hwnd)}
+
     # 1. 发送局部右键
     _post_right_click(hwnd, cx, cy)
     time.sleep(0.30)
 
-    # 2. 查找微信右键弹出菜单并 OCR 精准寻找「转文字」
-    menus = _find_wechat_popup_menus(hwnd)
+    # 2. 查找新弹出的微信右键菜单并 OCR 精准寻找「转文字」
+    all_menus = _find_wechat_popup_menus(hwnd)
+    menus = [m for m in all_menus if m[0] not in pre_menu_hwnds] or all_menus
     clicked_ok = False
     for m_hwnd, m_rect, mw, mh, m_cls in menus:
         m_img = _grab_small_window(m_hwnd, mw, mh, m_rect)
@@ -569,8 +617,9 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
             break
 
     if not clicked_ok:
-        # 安全熔断：发 ESC 关闭可能残留的右键菜单，绝不盲点！
-        for m_hwnd, _, _, _, _ in menus:
+        # 安全熔断：仅向新弹出的菜单发 ESC 关闭，绝不盲点也不误关已有浮窗
+        new_menus_only = [m for m in all_menus if m[0] not in pre_menu_hwnds]
+        for m_hwnd, _, _, _, _ in new_menus_only:
             try:
                 user32.PostMessageW(m_hwnd, 0x0100, 0x1B, 0)  # WM_KEYDOWN VK_ESCAPE
                 user32.PostMessageW(m_hwnd, 0x0101, 0x1B, 0)  # WM_KEYUP VK_ESCAPE
@@ -584,16 +633,30 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
         _log("⚠️ [语音转文字跳过] 未在右键菜单中识别到「转文字」（离屏模式可能受系统菜单限制），已安全取消。")
         return False
 
-    # 3. 轮询等待微信转写框渲染完成（最长 2.5s）
-    deadline = time.time() + 2.5
+    # 3. 轮询等待微信转写框渲染完成且不再处于“转换中”（最长 4.0s）
+    deadline = time.time() + 4.0
     while time.time() < deadline:
         time.sleep(0.35)
         img_now, _, _ = grab_fn(hwnd)
         if img_now is not None and before_hash is not None:
             W, H = img_now.size
-            patch_n = np.array(img_now)[max(0, cy + 12):min(H, cy + 110), max(0, cx - 40):min(W, cx + 280)]
-            if hashlib.md5(patch_n.tobytes()).hexdigest() != before_hash:
-                time.sleep(0.25)  # 等待文字完全渲染沉降
+            x1, y1 = max(0, cx - 40), max(0, cy + 12)
+            x2, y2 = min(W, cx + 280), min(H, cy + 110)
+            patch_arr = np.array(img_now)[y1:y2, x1:x2]
+            if patch_arr.size == 0:
+                continue
+            if hashlib.md5(patch_arr.tobytes()).hexdigest() != before_hash:
+                # 局部 OCR 校验是否仍停留在“转换中...”，避免过早放行把“转换中...”交给 AI 回复
+                try:
+                    crop_im = img_now.crop((x1, y1, x2, y2))
+                    ocr_chk, _ = ocr_engine(crop_im)
+                    chk_text = "".join(str(t or "").strip() for _, t, _ in (ocr_chk or []))
+                except Exception:
+                    chk_text = ""
+                if not chk_text or ("转换中" in chk_text or "正在转换" in chk_text):
+                    continue
+                time.sleep(0.20)  # 等待文字完全渲染沉降
                 _log("✅ [语音转文字完成] 检测到转写文本已渲染，准备交由 OCR 与 AI 处理。")
                 return True
-    return True
+    _log("⚠️ [语音转文字超时] 4 秒内未检测到最终转写结果，本轮跳过防误回「转换中」。")
+    return False

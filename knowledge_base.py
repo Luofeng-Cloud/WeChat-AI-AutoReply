@@ -8,6 +8,7 @@ import math
 import time
 import uuid
 import shutil
+import tempfile
 import zipfile
 import threading
 import xml.etree.ElementTree as ET
@@ -39,11 +40,10 @@ DEFAULT_KB_CONFIG = {
 
 # 常见中文/英文高频停用词（过滤后显著提升 BM25 精准度）
 STOPWORDS = set(
-    "的了呢啊吧吗哦嗯嘛呀哈在是我你他她它这那和与及就都也还很有个一不人"
-    "会要可以么什么怎么如何为什么请问一下帮我想问知道有没有能能不能"
+    "可以 什么 怎么 如何 为什么 请问 一下 帮我 想问 知道 有没有 能不能 "
     "the a an and or is are was were be to of in for on at with by from as"
     .split()
-) | set(list("的了呢啊吧吗哦嗯嘛呀哈在是我你他她它这那和与及就都也还很有个一不"))
+) | set(list("的了呢啊吧吗哦嗯嘛呀哈在是我你他她它这那和与及就都也还很有个一不人会要么能"))
 
 _LOCK = threading.RLock()
 
@@ -392,14 +392,50 @@ class KnowledgeBaseManager:
                 # 读失败时保持上一份有效内存缓存，绝不崩溃
                 pass
 
+    def _resolve_safe_stored_path(self, rel):
+        """校验 stored_path 必须位于 self.files_dir 目录内，防止路径穿越读写/删任意文件"""
+        if not rel or not isinstance(rel, str):
+            return None
+        try:
+            base = os.path.realpath(self.files_dir)
+            cand = os.path.realpath(os.path.join(self.kb_dir, rel))
+            if os.path.commonpath([base, cand]) == base and cand != base:
+                return cand
+        except Exception:
+            pass
+        return None
+
     def _save_atomic(self):
         with _LOCK:
             self._ensure_dirs()
             self._data["updated_at"] = time.time()
-            tmp_path = f"{self.index_file}.{os.getpid()}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self.index_file)
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".kb_index_", suffix=".tmp", dir=self.kb_dir
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(self._data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                last_err = None
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_path, self.index_file)
+                        tmp_path = None
+                        last_err = None
+                        break
+                    except PermissionError as e:
+                        last_err = e
+                        time.sleep(0.03 * (attempt + 1))
+                if last_err is not None:
+                    raise last_err
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
             self._cached_sig = self._file_sig()
             self._doc_text_cache.clear()
             self._bm25_ready = False
@@ -468,7 +504,7 @@ class KnowledgeBaseManager:
 
     def get_stats(self, direct_threshold=None):
         self._load_if_needed()
-        thr = int(direct_threshold or DEFAULT_KB_CONFIG["direct_threshold"])
+        thr = int(DEFAULT_KB_CONFIG["direct_threshold"] if direct_threshold is None else direct_threshold)
         with _LOCK:
             docs = self._data.get("documents", [])
             enabled_docs = [d for d in docs if d.get("enabled", True)]
@@ -491,7 +527,6 @@ class KnowledgeBaseManager:
 
     def add_file(self, src_path, chunk_size=None, chunk_overlap=None):
         """导入用户选择的本地文件，解析、切片并持久化"""
-        self._load_if_needed()
         text = extract_text_from_file(src_path)
         if not text:
             raise ValueError("文件内容为空，未提取到任何有效文字。")
@@ -500,11 +535,12 @@ class KnowledgeBaseManager:
         ext = os.path.splitext(orig_name)[1].lower()
         doc_id = f"kb_{int(time.time())}_{uuid.uuid4().hex[:6]}"
 
-        cs = int(chunk_size or DEFAULT_KB_CONFIG["chunk_size"])
-        co = int(chunk_overlap or DEFAULT_KB_CONFIG["chunk_overlap"])
+        cs = int(DEFAULT_KB_CONFIG["chunk_size"] if chunk_size is None else chunk_size)
+        co = int(DEFAULT_KB_CONFIG["chunk_overlap"] if chunk_overlap is None else chunk_overlap)
         chunks = split_text_to_chunks(text, chunk_size=cs, overlap=co)
 
         with _LOCK:
+            self._load_if_needed()
             self._ensure_dirs()
             stored_rel = os.path.join("files", f"{doc_id}{ext}")
             stored_abs = os.path.join(self.kb_dir, stored_rel)
@@ -521,13 +557,23 @@ class KnowledgeBaseManager:
                 "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "chunks": chunks,
             }
-            self._data.setdefault("documents", []).append(doc_obj)
-            self._save_atomic()
+            docs = self._data.setdefault("documents", [])
+            docs.append(doc_obj)
+            try:
+                self._save_atomic()
+            except Exception:
+                if doc_obj in docs:
+                    docs.remove(doc_obj)
+                if os.path.exists(stored_abs):
+                    try:
+                        os.remove(stored_abs)
+                    except Exception:
+                        pass
+                raise
             return doc_obj
 
     def add_text_note(self, title, content, chunk_size=None, chunk_overlap=None):
         """直接在控制中心新建纯文本知识笔记并入库"""
-        self._load_if_needed()
         title = (title or "").strip() or f"自定义笔记_{time.strftime('%m%d_%H%M')}"
         # 清理文件名非法字符
         safe_title = re.sub(r'[\\/:*?"<>|]+', "_", title)
@@ -539,11 +585,12 @@ class KnowledgeBaseManager:
             raise ValueError("笔记内容不能为空。")
 
         doc_id = f"kb_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        cs = int(chunk_size or DEFAULT_KB_CONFIG["chunk_size"])
-        co = int(chunk_overlap or DEFAULT_KB_CONFIG["chunk_overlap"])
+        cs = int(DEFAULT_KB_CONFIG["chunk_size"] if chunk_size is None else chunk_size)
+        co = int(DEFAULT_KB_CONFIG["chunk_overlap"] if chunk_overlap is None else chunk_overlap)
         chunks = split_text_to_chunks(text, chunk_size=cs, overlap=co)
 
         with _LOCK:
+            self._load_if_needed()
             self._ensure_dirs()
             stored_rel = os.path.join("files", f"{doc_id}.txt")
             stored_abs = os.path.join(self.kb_dir, stored_rel)
@@ -561,24 +608,40 @@ class KnowledgeBaseManager:
                 "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "chunks": chunks,
             }
-            self._data.setdefault("documents", []).append(doc_obj)
-            self._save_atomic()
+            docs = self._data.setdefault("documents", [])
+            docs.append(doc_obj)
+            try:
+                self._save_atomic()
+            except Exception:
+                if doc_obj in docs:
+                    docs.remove(doc_obj)
+                if os.path.exists(stored_abs):
+                    try:
+                        os.remove(stored_abs)
+                    except Exception:
+                        pass
+                raise
             return doc_obj
 
     def toggle_document(self, doc_id, enabled=None):
-        self._load_if_needed()
         with _LOCK:
+            self._load_if_needed()
             for d in self._data.get("documents", []):
                 if d.get("id") == doc_id:
-                    new_state = (not bool(d.get("enabled", True))) if enabled is None else bool(enabled)
+                    old_state = bool(d.get("enabled", True))
+                    new_state = (not old_state) if enabled is None else bool(enabled)
                     d["enabled"] = new_state
-                    self._save_atomic()
+                    try:
+                        self._save_atomic()
+                    except Exception:
+                        d["enabled"] = old_state
+                        raise
                     return new_state
             return None
 
     def delete_document(self, doc_id):
-        self._load_if_needed()
         with _LOCK:
+            self._load_if_needed()
             docs = self._data.get("documents", [])
             target = None
             remain = []
@@ -590,16 +653,19 @@ class KnowledgeBaseManager:
             if target is None:
                 return False
             self._data["documents"] = remain
-            # 清理持久化副本文件
-            rel = target.get("stored_path")
-            if rel:
-                abs_p = os.path.join(self.kb_dir, rel)
+            try:
+                # 先持久化索引，成功后再清理物理副本（失败时完整回滚内存）
+                self._save_atomic()
+            except Exception:
+                self._data["documents"] = docs
+                raise
+            abs_p = self._resolve_safe_stored_path(target.get("stored_path"))
+            if abs_p:
                 try:
                     if os.path.exists(abs_p):
                         os.remove(abs_p)
                 except Exception:
                     pass
-            self._save_atomic()
             return True
 
     # -------------------------------------------------------------------------
@@ -801,14 +867,12 @@ class KnowledgeBaseManager:
             return self._doc_text_cache[doc_id]
 
         text = ""
-        rel = doc.get("stored_path")
-        if rel:
-            abs_p = os.path.join(self.kb_dir, rel)
-            if os.path.exists(abs_p):
-                try:
-                    text = extract_text_from_file(abs_p)
-                except Exception:
-                    text = ""
+        abs_p = self._resolve_safe_stored_path(doc.get("stored_path"))
+        if abs_p and os.path.exists(abs_p):
+            try:
+                text = extract_text_from_file(abs_p)
+            except Exception:
+                text = ""
         if not text:
             # 兜底用切片拼接
             text = "\n".join(ch.get("text", "") for ch in doc.get("chunks", []) if ch.get("text"))

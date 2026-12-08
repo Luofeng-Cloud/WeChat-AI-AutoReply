@@ -1,6 +1,7 @@
-"""WeChat AI Auto-Reply Control Center (PySide6 + PySide6-Fluent-Widgets)."""
+"""WeChat AI Auto-Reply Control Center (Pure PySide6 Modern Card UI)."""
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -13,20 +14,13 @@ from ctypes import wintypes
 
 import psutil
 import requests
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QGuiApplication, QIcon, QPixmap, QTextCursor
-from PySide6.QtWidgets import QApplication, QFileDialog, QTableWidgetItem
-from qfluentwidgets import (
-    FluentIcon,
-    InfoBar,
-    InfoBarPosition,
-    MessageBox,
-    MSFluentWindow,
-    NavigationItemPosition,
-    Theme,
-    isDarkTheme,
-    setTheme,
-    setThemeColor,
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QTableWidgetItem,
+    QWidget,
 )
 
 from ui.dialogs import ChunkPreviewDialog, NewNoteDialog, PersonaEditDialog
@@ -38,6 +32,8 @@ from ui.pages import (
     SandboxPage,
     WhitelistPage,
 )
+from ui.theme import build_ui_font, theme_manager
+from ui.widgets import ConfirmDialog, FramelessMainWindow, ToastManager
 
 try:
     import knowledge_base as kb_engine
@@ -69,9 +65,46 @@ PID_FILE = os.path.join(WORKSPACE_DIR, "wechat_bot_dev.pid")
 BOT_SCRIPT = os.path.join(WORKSPACE_DIR, "wechat_ai_bot_dev.py")
 KILL_SCRIPT = os.path.join(WORKSPACE_DIR, "kill_wechat_bot_dev.py")
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+# Use private WinDLL instances so argtypes/restype never mutate global ctypes.windll singletons
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
+
+user32.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+user32.OpenDesktopW.restype = wintypes.HANDLE
+user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+user32.SetThreadDesktop.restype = wintypes.BOOL
+user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+user32.CloseDesktop.restype = wintypes.BOOL
+user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_ssize_t]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.c_void_p]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
+
+_shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+_shell32.ShellExecuteW.restype = ctypes.c_void_p
 
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -94,7 +127,6 @@ class PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
-# Use private WinDLL instances so argtypes/restype never mutate global ctypes.windll singletons
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
 _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -102,23 +134,20 @@ _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENT
 _kernel32.Process32FirstW.restype = wintypes.BOOL
 _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
 _kernel32.Process32NextW.restype = wintypes.BOOL
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
 
 _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 _ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
 _ole32.CoInitializeEx.restype = ctypes.c_long
 _ole32.CoUninitialize.argtypes = []
 _ole32.CoUninitialize.restype = None
-
-_dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-_dwmapi.DwmSetWindowAttribute.argtypes = [
-    wintypes.HWND,
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-]
-_dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
 
 _thread_local = threading.local()
 _wx_hwnd_lock = threading.Lock()
@@ -137,6 +166,37 @@ class WINDOWPLACEMENT(ctypes.Structure):
     ]
 
 
+def _get_virtual_desktop_rect() -> tuple[int, int, int, int]:
+    """获取多屏虚拟桌面外包矩形 (vx, vy, vw, vh)，兼容副屏位于主屏左侧/上方（负坐标）场景。"""
+    try:
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    return 0, 0, 1920, 1080
+
+
+def _is_rect_offscreen(rect: wintypes.RECT) -> bool:
+    """判断窗口是否位于多屏虚拟桌面之外（已隐藏离屏），避免把左/上副屏的正常窗口误判为离屏。"""
+    vx, vy, vw, vh = _get_virtual_desktop_rect()
+    return (
+        rect.right <= (vx - 50)
+        or rect.bottom <= (vy - 50)
+        or rect.left >= (vx + vw + 50)
+        or rect.top >= (vy + vh + 50)
+    )
+
+
+def _compute_offscreen_origin(w: int, h: int) -> tuple[int, int]:
+    """计算绝对位于所有显示器虚拟桌面之外的离屏隐藏坐标。"""
+    vx, vy, _, _ = _get_virtual_desktop_rect()
+    return min(vx, 0) - max(int(w), 2000), min(vy, 0) - max(int(h), 2000)
+
+
 def get_wechat_normal_rect(hwnd):
     """获取微信在正常桌面状态下的坐标与长宽 (即便当前最小化或离屏也能准确提取)"""
     try:
@@ -146,7 +206,7 @@ def get_wechat_normal_rect(hwnd):
             r = wp.rcNormalPosition
             w = r.right - r.left
             h = r.bottom - r.top
-            if w >= 400 and h >= 300 and r.left >= -500 and r.top >= -500:
+            if w >= 400 and h >= 300 and not _is_rect_offscreen(r):
                 return [int(r.left), int(r.top), int(w), int(h)]
     except Exception:
         pass
@@ -155,7 +215,7 @@ def get_wechat_normal_rect(hwnd):
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         w = rect.right - rect.left
         h = rect.bottom - rect.top
-        if w >= 400 and h >= 300 and rect.left >= -500 and rect.top >= -500:
+        if w >= 400 and h >= 300 and not _is_rect_offscreen(rect):
             return [int(rect.left), int(rect.top), int(w), int(h)]
     except Exception:
         pass
@@ -176,6 +236,35 @@ def ensure_default_desktop(force: bool = False):
         pass
 
 
+_WECHAT_PROC_NAMES = {"wechat.exe", "weixin.exe"}
+
+
+def _get_hwnd_process_name(hwnd) -> str:
+    """获取窗口所属进程镜像文件名（小写），失败返回空串。"""
+    h_proc = None
+    try:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        h_proc = _kernel32.OpenProcess(0x1000, False, pid.value)
+        if not h_proc:
+            return ""
+        buf_len = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if _kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        pass
+    finally:
+        if h_proc:
+            try:
+                _kernel32.CloseHandle(h_proc)
+            except Exception:
+                pass
+    return ""
+
+
 def _is_valid_wechat_hwnd(hwnd) -> tuple[bool, int | None]:
     """Fast check whether a cached HWND is still an active non-shell WeChat main window."""
     if not hwnd or not user32.IsWindow(hwnd):
@@ -183,13 +272,26 @@ def _is_valid_wechat_hwnd(hwnd) -> tuple[bool, int | None]:
     class_buff = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, class_buff, 256)
     c = class_buff.value
-    if "Qt51514QWindowIcon" not in c and "WeChatMainWndForPC" not in c:
+    is_wx_v4 = "Qt51514QWindowIcon" in c
+    is_wx_v3 = "WeChatMainWndForPC" in c
+    if not is_wx_v4 and not is_wx_v3:
+        return False, None
+    proc_name = _get_hwnd_process_name(hwnd)
+    if proc_name and proc_name not in _WECHAT_PROC_NAMES:
+        return False, None
+    if not proc_name and not is_wx_v3:
+        return False, None
+    rect = wintypes.RECT()
+    has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+    w_px = (rect.right - rect.left) if has_rect else 0
+    h_px = (rect.bottom - rect.top) if has_rect else 0
+    if w_px < 300 or h_px < 200:
         return False, None
     wname = ctypes.create_unicode_buffer(256)
     user32.GetWindowTextW(hwnd, wname, 256)
-    if wname.value == "Weixin":
+    if wname.value == "Weixin" and not user32.IsWindowVisible(hwnd):
         return False, None
-    return True, (4 if "Qt" in c else 3)
+    return True, (4 if is_wx_v4 else 3)
 
 
 def get_wechat_hwnd(force_refresh: bool = False):
@@ -216,27 +318,47 @@ def get_wechat_hwnd(force_refresh: bool = False):
         class_buff = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(hwnd, class_buff, 256)
         c = class_buff.value
-        if "Qt51514QWindowIcon" in c or "WeChatMainWndForPC" in c:
+        is_wx_v4 = "Qt51514QWindowIcon" in c
+        is_wx_v3 = "WeChatMainWndForPC" in c
+        if is_wx_v4 or is_wx_v3:
+            proc_name = _get_hwnd_process_name(hwnd)
+            if proc_name and proc_name not in _WECHAT_PROC_NAMES:
+                return True
+            if not proc_name and not is_wx_v3:
+                return True
+
             wname = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, wname, 256)
             t = wname.value
-            # 微信 4.0 伴随空壳代理窗口标题固定为纯英文 "Weixin"
-            is_shell = t == "Weixin"
-            ver = 4 if "Qt" in c else 3
-            candidates.append((hwnd, ver, t, is_shell))
-            if is_shell and user32.IsWindowVisible(hwnd):
-                try:
-                    user32.ShowWindow(hwnd, 0)  # SW_HIDE 静默隐藏空壳代理窗口
-                except Exception:
-                    pass
+            rect = wintypes.RECT()
+            has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+            w_px = (rect.right - rect.left) if has_rect else 0
+            h_px = (rect.bottom - rect.top) if has_rect else 0
+            area = max(0, w_px) * max(0, h_px)
+            is_vis = bool(user32.IsWindowVisible(hwnd))
+
+            # 微信 4.0 空壳代理窗口：标题固定为 "Weixin" 且不可见或尺寸极小（不误隐藏英文版微信真实主窗）
+            is_shell = t == "Weixin" and (not is_vis or w_px < 300 or h_px < 200)
+            if is_shell:
+                if is_vis:
+                    try:
+                        user32.ShowWindow(hwnd, 0)  # SW_HIDE 静默隐藏空壳代理窗口
+                    except Exception:
+                        pass
+                return True
+
+            if w_px >= 300 and h_px >= 200:
+                is_main_title = t in ("微信", "WeChat", "Weixin")
+                ver = 4 if is_wx_v4 else 3
+                candidates.append((is_main_title, is_vis, area, hwnd, ver))
         return True
 
     cb = WNDENUMPROC(enum_proc)
     user32.EnumWindows(cb, 0)
 
-    real_candidates = [c for c in candidates if not c[3]]
-    if real_candidates:
-        hwnd, ver = real_candidates[0][0], real_candidates[0][1]
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        hwnd, ver = candidates[0][3], candidates[0][4]
         with _wx_hwnd_lock:
             _cached_wx_hwnd, _cached_wx_ver = hwnd, ver
         return hwnd, ver
@@ -244,8 +366,6 @@ def get_wechat_hwnd(force_refresh: bool = False):
     with _wx_hwnd_lock:
         _cached_wx_hwnd = None
         _cached_wx_ver = None
-    if candidates:
-        return candidates[0][0], candidates[0][1]
     return None, None
 
 
@@ -415,35 +535,64 @@ def resolve_friend_persona(cfg: dict, sender: str) -> tuple[str, str | None, boo
     return "", None, False
 
 
+def _safe_int(val, default: int, min_v: int | None = None, max_v: int | None = None) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            out = int(default)
+        else:
+            out = int(float(val))
+    except Exception:
+        out = int(default)
+    if min_v is not None:
+        out = max(min_v, out)
+    if max_v is not None:
+        out = min(max_v, out)
+    return out
+
+
+def _safe_float(val, default: float, min_v: float | None = None, max_v: float | None = None) -> float:
+    try:
+        if val is None or isinstance(val, bool):
+            out = float(default)
+        else:
+            out = float(val)
+    except Exception:
+        out = float(default)
+    if min_v is not None:
+        out = max(min_v, out)
+    if max_v is not None:
+        out = min(max_v, out)
+    return out
+
+
 class _BridgeSignals(QObject):
     """Thread-safe Qt signals for background monitor and async sandbox requests."""
 
-    monitorUpdated = Signal(str, str, str, str, str, bool)
+    monitorUpdated = Signal(str, str, str, str, str, bool, int)
     sandboxFinished = Signal(str)
     botActionFinished = Signal(str, str, str)
 
 
-class WeChatBotGUI(MSFluentWindow):
-    """Main Fluent Design control center window for WeChat AI Auto-Reply."""
+class WeChatBotGUI(FramelessMainWindow):
+    """Main WinUI 3 style control center window built with pure PySide6."""
 
     def __init__(self):
-        super().__init__()
-        self.setWindowTitle("微信 AI 自动回复 · Fluent 控制中心")
-        self.resize(1080, 760)
-        self.setMinimumSize(940, 650)
-        self.setMicaEffectEnabled(False)
-        self._clear_residual_dwm_effects()
-        self.setCustomBackgroundColor("#F0F4F9", "#202020")
-
         ico_file = self._resolve_icon_path()
-        if ico_file:
-            self.setWindowIcon(QIcon(ico_file))
+        self._app_icon = QIcon(ico_file) if ico_file else QIcon()
+        super().__init__(
+            title="微信 AI 自动回复 · 控制中心",
+            app_icon=self._app_icon,
+        )
+        self.resize(1100, 740)
+        self.setMinimumSize(940, 650)
 
         self.config_data = self.load_config()
         self.log_pos = 0
+        self._log_gen = 0
         self._log_lock = threading.Lock()
         self.is_monitoring = True
         self.sandbox_img_path = ""
+        self._bot_pid_lock = threading.Lock()
         self._cached_bot_pid = None
         self._bot_action_busy = False
         self._last_ui_wx = None
@@ -454,36 +603,60 @@ class WeChatBotGUI(MSFluentWindow):
         self._signals.sandboxFinished.connect(self._on_sandbox_finished)
         self._signals.botActionFinished.connect(self._on_bot_action_finished)
 
+        self._route_map: dict[str, QWidget] = {}
+        self._persona_resize_timer = QTimer(self)
+        self._persona_resize_timer.setSingleShot(True)
+        self._persona_resize_timer.setInterval(60)
+        self._persona_resize_timer.timeout.connect(self._sync_personas_table_heights)
         self._init_pages()
         self._init_navigation()
         self._connect_signals()
+        self._selection_guards = [
+            (
+                self.promptPage.tblPersonas,
+                (self.promptPage.btnEditPersona, self.promptPage.btnDelPersona),
+            ),
+            (self.whitelistPage.listWl, (self.whitelistPage.btnDelWl,)),
+            (self.whitelistPage.listBl, (self.whitelistPage.btnDelBl,)),
+            (
+                self.kbPage.tblKb,
+                (
+                    self.kbPage.btnKbToggle,
+                    self.kbPage.btnKbPreview,
+                    self.kbPage.btnKbDelete,
+                ),
+            ),
+        ]
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
         self.load_settings_to_ui()
+        theme_manager.register_window(self)
         self.start_background_monitors()
 
-    def _clear_residual_dwm_effects(self):
-        """Disable leftover Acrylic/Mica DWM backdrop so drag/resize stays smooth."""
-        if sys.platform != "win32":
-            return
-        try:
-            hwnd = int(self.winId())
-            if hasattr(self, "windowEffect"):
-                if hasattr(self.windowEffect, "disableBlurBehindWindow"):
-                    self.windowEffect.disableBlurBehindWindow(hwnd)
-            build = sys.getwindowsversion().build
-            if build >= 22523:
-                # DWMWA_SYSTEMBACKDROP_TYPE (38) = DWMSBT_NONE (1)
-                val = ctypes.c_int(1)
-                _dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(val), 4)
-            elif build >= 22000:
-                val = ctypes.c_int(0)
-                _dwmapi.DwmSetWindowAttribute(hwnd, 1029, ctypes.byref(val), 4)
-        except Exception:
-            pass
-
-    def refreshBackgroundBlurEffect(self):
-        """Avoid re-enabling DWM blur-behind on maximize when Mica is disabled."""
-        if self.isMicaEffectEnabled() and hasattr(super(), "refreshBackgroundBlurEffect"):
-            super().refreshBackgroundBlurEffect()
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseButtonPress and isinstance(obj, QWidget):
+            try:
+                if obj.window() is self:
+                    for view, keep_btns in self._selection_guards:
+                        if not view.isVisible():
+                            continue
+                        sel_model = view.selectionModel()
+                        has_sel = (
+                            (sel_model is not None and sel_model.hasSelection())
+                            or view.currentIndex().isValid()
+                        )
+                        if not has_sel:
+                            continue
+                        if obj is view or view.isAncestorOf(obj):
+                            continue
+                        if any(obj is b or b.isAncestorOf(obj) for b in keep_btns):
+                            continue
+                        view.clearSelection()
+                        view.setCurrentIndex(QModelIndex())
+            except RuntimeError:
+                pass
+        return super().eventFilter(obj, event)
 
     @staticmethod
     def _resolve_icon_path() -> str:
@@ -503,32 +676,52 @@ class WeChatBotGUI(MSFluentWindow):
         pdf_ok = kb_engine.is_pdf_supported() if kb_engine is not None else True
         self.homePage = HomePage(self)
         for lbl in (self.homePage.lblWxStatus, self.homePage.lblBotStatus):
-            f = lbl.font()
-            f.setWeight(QFont.Weight.DemiBold)
-            lbl.setFont(f)
+            lbl.setFont(build_ui_font(14, QFont.Weight.DemiBold))
         self.enginePage = EnginePage(self)
         self.promptPage = PromptPage(list(DEFAULT_PROMPTS.keys()), self)
         self.whitelistPage = WhitelistPage(self)
         self.kbPage = KnowledgeBasePage(pdf_supported=pdf_ok, parent=self)
         self.sandboxPage = SandboxPage(self)
 
-    def _init_navigation(self):
-        self.addSubInterface(self.homePage, FluentIcon.HOME, "控制台")
-        self.addSubInterface(self.enginePage, FluentIcon.SETTING, "AI 引擎")
-        self.addSubInterface(self.promptPage, FluentIcon.EDIT, "人设词")
-        self.addSubInterface(self.whitelistPage, FluentIcon.PEOPLE, "白名单")
-        self.addSubInterface(self.kbPage, FluentIcon.BOOK_SHELF, "知识库")
-        self.addSubInterface(self.sandboxPage, FluentIcon.ROBOT, "测试沙盒")
+    def _register_page(self, route_key: str, widget: QWidget, icon_name: str, text: str):
+        self._route_map[route_key] = widget
+        self.pageStack.addWidget(widget)
+        self.sidebar.addNavItem(route_key, icon_name, text)
 
-        self.navigationInterface.addItem(
-            routeKey="toggleTheme",
-            icon=FluentIcon.CONSTRACT,
+    def switch_to_route(self, route_key: str):
+        page = self._route_map.get(route_key)
+        if page is not None:
+            self.pageStack.setCurrentWidget(page)
+            self.sidebar.setCurrentRoute(route_key)
+            if route_key == "prompt":
+                QTimer.singleShot(0, self._sync_personas_table_heights)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if (
+            hasattr(self, "promptPage")
+            and self.pageStack.currentWidget() is self.promptPage
+        ):
+            self._persona_resize_timer.start()
+
+    def _init_navigation(self):
+        self._register_page("home", self.homePage, "home", "控制台")
+        self._register_page("engine", self.enginePage, "settings", "AI 引擎")
+        self._register_page("prompt", self.promptPage, "edit", "人设词")
+        self._register_page("whitelist", self.whitelistPage, "people", "白名单")
+        self._register_page("kb", self.kbPage, "book", "知识库")
+        self._register_page("sandbox", self.sandboxPage, "bot", "测试沙盒")
+        self.sidebar.routeSelected.connect(self.switch_to_route)
+
+        self._themeNavItem = self.sidebar.addNavItem(
+            route_key="toggleTheme",
+            icon_name="theme",
             text="切换主题",
-            onClick=self.toggle_theme_mode,
+            bottom=True,
             selectable=False,
-            position=NavigationItemPosition.BOTTOM,
+            on_click=self.toggle_theme_mode,
         )
-        self.switchTo(self.homePage)
+        self.switch_to_route("home")
 
     def _connect_signals(self):
         # Home page
@@ -541,6 +734,9 @@ class WeChatBotGUI(MSFluentWindow):
         self.homePage.btnClearLog.clicked.connect(self.clear_logs)
 
         # Engine page
+        self.enginePage.swPrefix.checkedChanged.connect(
+            self.enginePage.entPrefix.setEnabled
+        )
         self.enginePage.btnSaveEngine.clicked.connect(
             lambda: self.save_ui_to_config(show_msg=True)
         )
@@ -591,56 +787,43 @@ class WeChatBotGUI(MSFluentWindow):
         self.sandboxPage.btnClearImg.clicked.connect(self.clear_sandbox_image)
 
     def toggle_theme_mode(self):
-        """Toggle between Light and Dark Fluent themes."""
-        target = Theme.LIGHT if isDarkTheme() else Theme.DARK
-        setTheme(target)
-        mode_name = "深色模式" if target == Theme.DARK else "浅色模式"
+        """Toggle between Light and Dark themes."""
+        is_dark = theme_manager.toggle()
+        mode_name = "深色模式" if is_dark else "浅色模式"
         self._toast_info("主题已切换", f"当前已切换至{mode_name}")
 
     def _toast_success(self, title: str, content: str):
-        InfoBar.success(
-            title=title,
-            content=content,
-            orient=Qt.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=3000,
-            parent=self,
+        ToastManager.show(
+            self, level="success", title=title, content=content, duration=3000
         )
 
     def _toast_info(self, title: str, content: str):
-        InfoBar.info(
-            title=title,
-            content=content,
-            orient=Qt.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=2800,
-            parent=self,
+        ToastManager.show(
+            self, level="info", title=title, content=content, duration=2800
         )
 
     def _toast_warning(self, title: str, content: str):
-        InfoBar.warning(
-            title=title,
-            content=content,
-            orient=Qt.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=3500,
-            parent=self,
+        ToastManager.show(
+            self, level="warning", title=title, content=content, duration=3500
         )
 
     def _alert_error(self, title: str, content: str):
-        box = MessageBox(title, content, self)
-        box.cancelButton.hide()
-        box.yesButton.setText("确定")
-        box.exec()
+        box = ConfirmDialog(title, content, self)
+        try:
+            box.cancelButton.hide()
+            box.yesButton.setText("确定")
+            box.exec()
+        finally:
+            box.deleteLater()
 
     def _confirm_action(self, title: str, content: str) -> bool:
-        box = MessageBox(title, content, self)
-        box.yesButton.setText("确定")
-        box.cancelButton.setText("取消")
-        return bool(box.exec())
+        box = ConfirmDialog(title, content, self)
+        try:
+            box.yesButton.setText("确定")
+            box.cancelButton.setText("取消")
+            return bool(box.exec())
+        finally:
+            box.deleteLater()
 
     @staticmethod
     def _sanitize_window_rect(rect_val) -> tuple[int, int, int, int]:
@@ -659,13 +842,45 @@ class WeChatBotGUI(MSFluentWindow):
                 x, y, w, h = default_rect
         if w < 400 or h < 300:
             w, h = default_rect[2], default_rect[3]
-        screen = QGuiApplication.primaryScreen()
-        geo = screen.availableGeometry() if screen else None
-        screen_w = geo.width() if geo else 1920
-        screen_h = geo.height() if geo else 1080
-        if x < 0 or x > screen_w - 200 or y < 0 or y > screen_h - 200:
-            x = max(50, int((screen_w - w) / 2))
-            y = max(50, int((screen_h - h) / 2))
+
+        # Validate in Win32 physical pixels (matching GetWindowRect / SetWindowPos across DPI & multi-monitor)
+        vx = vy = 0
+        vw = vh = 0
+        work_left = work_top = 0
+        work_w = work_h = 0
+        try:
+            vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+            vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            work = wintypes.RECT()
+            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0):  # SPI_GETWORKAREA
+                work_left, work_top = int(work.left), int(work.top)
+                work_w = int(work.right - work.left)
+                work_h = int(work.bottom - work.top)
+        except Exception:
+            pass
+
+        if vw <= 0 or vh <= 0 or work_w <= 0 or work_h <= 0:
+            screen = QGuiApplication.primaryScreen()
+            geo = screen.availableGeometry() if screen else None
+            dpr = float(screen.devicePixelRatio() or 1.0) if screen else 1.0
+            work_left = int(round(geo.x() * dpr)) if geo else 0
+            work_top = int(round(geo.y() * dpr)) if geo else 0
+            work_w = int(round(geo.width() * dpr)) if geo else 1920
+            work_h = int(round(geo.height() * dpr)) if geo else 1080
+            if vw <= 0 or vh <= 0:
+                vx, vy, vw, vh = work_left, work_top, work_w, work_h
+
+        visible_on_desktop = (
+            (x + w) > (vx + 80)
+            and x < (vx + vw - 80)
+            and y >= (vy - 40)
+            and y < (vy + vh - 80)
+        )
+        if not visible_on_desktop:
+            x = work_left + max(50, int((work_w - w) / 2))
+            y = work_top + max(50, int((work_h - h) / 2))
         return x, y, w, h
 
     def closeEvent(self, event):
@@ -675,7 +890,7 @@ class WeChatBotGUI(MSFluentWindow):
             if hwnd:
                 rect = wintypes.RECT()
                 user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                if not user32.IsIconic(hwnd) and (rect.left < -500 or rect.top < -500):
+                if not user32.IsIconic(hwnd) and _is_rect_offscreen(rect):
                     x, y, w, h = self._sanitize_window_rect(
                         self.config_data.get("saved_window_rect")
                     )
@@ -692,9 +907,34 @@ class WeChatBotGUI(MSFluentWindow):
         except Exception:
             pass
         self.is_monitoring = False
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.removeEventFilter(self)
         super().closeEvent(event)
 
     def load_config(self):
+        def _to_int(val, dft, lo=None, hi=None):
+            try:
+                out = int(dft) if (val is None or isinstance(val, bool)) else int(float(val))
+            except Exception:
+                out = int(dft)
+            if lo is not None:
+                out = max(lo, out)
+            if hi is not None:
+                out = min(hi, out)
+            return out
+
+        def _to_float(val, dft, lo=None, hi=None):
+            try:
+                out = float(dft) if (val is None or isinstance(val, bool)) else float(val)
+            except Exception:
+                out = float(dft)
+            if lo is not None:
+                out = max(lo, out)
+            if hi is not None:
+                out = min(hi, out)
+            return out
+
         default = {
             "ai_engine": "openai_api",
             "openai_api": {
@@ -748,6 +988,18 @@ class WeChatBotGUI(MSFluentWindow):
                         oa_loaded = default.get("openai_api")
                         if isinstance(oa_loaded, dict):
                             oa_default.update(oa_loaded)
+                        # 兼容迁移遗留顶层键至 openai_api，并清除顶层冗余键防止覆盖 GUI 新配置
+                        if not oa_default.get("api_key") and default.get("api_key"):
+                            oa_default["api_key"] = str(default.get("api_key") or "")
+                        if not oa_default.get("api_base") and default.get("api_url"):
+                            oa_default["api_base"] = str(default.get("api_url") or "")
+                        if not oa_default.get("model") and default.get("api_model"):
+                            oa_default["model"] = str(default.get("api_model") or "")
+                        for legacy_k in ("api_key", "api_url", "api_model"):
+                            default.pop(legacy_k, None)
+                        oa_default["temperature"] = _to_float(
+                            oa_default.get("temperature", 0.7), 0.7, 0.0, 2.0
+                        )
                         default["openai_api"] = oa_default
                     # 健壮性：手改配置可能把名单/人设写成 null/非预期类型，统一纠正防启动崩溃
                     fp = default.get("friend_personas")
@@ -770,7 +1022,7 @@ class WeChatBotGUI(MSFluentWindow):
                     )
                     kb_c = default.get("knowledge_base")
                     if not isinstance(kb_c, dict):
-                        default["knowledge_base"] = {
+                        kb_merged = {
                             "enabled": True,
                             "direct_threshold": 3000,
                             "top_k": 3,
@@ -784,13 +1036,23 @@ class WeChatBotGUI(MSFluentWindow):
                             "max_context_chars": 1800,
                         }
                         kb_merged.update(kb_c)
-                        default["knowledge_base"] = kb_merged
+                    kb_merged["enabled"] = bool(kb_merged.get("enabled", True))
+                    kb_merged["direct_threshold"] = _to_int(
+                        kb_merged.get("direct_threshold", 3000), 3000, 0, 100000
+                    )
+                    kb_merged["top_k"] = _to_int(
+                        kb_merged.get("top_k", 3), 3, 1, 8
+                    )
+                    kb_merged["max_context_chars"] = _to_int(
+                        kb_merged.get("max_context_chars", 1800), 1800, 500, 6000
+                    )
+                    default["knowledge_base"] = kb_merged
             except Exception as e:
                 print(f"Error loading config: {e}")
         return default
 
     def save_config(self) -> bool:
-        """Persist self.config_data atomically to CONFIG_FILE."""
+        """Persist self.config_data atomically to CONFIG_FILE with Windows sharing-retry."""
         tmp_path = None
         try:
             cfg_dir = os.path.dirname(os.path.abspath(CONFIG_FILE))
@@ -801,7 +1063,18 @@ class WeChatBotGUI(MSFluentWindow):
                 json.dump(self.config_data, f, ensure_ascii=False, indent=4)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, CONFIG_FILE)
+            last_err = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, CONFIG_FILE)
+                    tmp_path = None
+                    last_err = None
+                    break
+                except PermissionError as e:
+                    last_err = e
+                    time.sleep(0.03 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
             return True
         except Exception as e:
             if tmp_path and os.path.exists(tmp_path):
@@ -829,7 +1102,9 @@ class WeChatBotGUI(MSFluentWindow):
         except Exception:
             self.enginePage.spinTemp.setValue(0.7)
 
-        self.enginePage.swPrefix.setChecked(bool(c.get("include_prefix", False)))
+        include_prefix = bool(c.get("include_prefix", False))
+        self.enginePage.swPrefix.setChecked(include_prefix)
+        self.enginePage.entPrefix.setEnabled(include_prefix)
         self.enginePage.entPrefix.setText(c.get("reply_prefix") or "[AI自动回复] ")
         try:
             self.enginePage.spinDelay.setValue(float(c.get("reply_delay_seconds") or 0.0))
@@ -896,18 +1171,28 @@ class WeChatBotGUI(MSFluentWindow):
         self.kbPage.swKbEnabled.blockSignals(True)
         self.kbPage.swKbEnabled.setChecked(bool(kb_c.get("enabled", True)))
         self.kbPage.swKbEnabled.blockSignals(False)
-        self.kbPage.spinKbTopK.setValue(int(kb_c.get("top_k", 3)))
-        self.kbPage.spinKbMaxChars.setValue(int(kb_c.get("max_context_chars", 1800)))
+        self.kbPage.spinKbTopK.setValue(_safe_int(kb_c.get("top_k", 3), 3, 1, 8))
+        self.kbPage.spinKbMaxChars.setValue(
+            _safe_int(kb_c.get("max_context_chars", 1800), 1800, 500, 6000)
+        )
         self.refresh_kb_list()
 
     def save_ui_to_config(self, show_msg: bool = True):
         self.config_data["ai_engine"] = "openai_api"
-        self.config_data["openai_api"] = {
+        old_oa = (
+            dict(self.config_data.get("openai_api"))
+            if isinstance(self.config_data.get("openai_api"), dict)
+            else {}
+        )
+        old_oa.update({
             "api_key": self.enginePage.entApiKey.text().strip(),
             "api_base": self.enginePage.entApiBase.text().strip(),
             "model": self.enginePage.entModel.text().strip(),
             "temperature": round(float(self.enginePage.spinTemp.value()), 2),
-        }
+        })
+        self.config_data["openai_api"] = old_oa
+        for legacy_k in ("api_key", "api_url", "api_model"):
+            self.config_data.pop(legacy_k, None)
         self.config_data["include_prefix"] = bool(self.enginePage.swPrefix.isChecked())
         self.config_data["reply_prefix"] = self.enginePage.entPrefix.text()
         self.config_data["reply_delay_seconds"] = round(
@@ -927,7 +1212,7 @@ class WeChatBotGUI(MSFluentWindow):
         cur_preset = self.promptPage.cboPresets.currentText()
         self.config_data["system_prompt"] = cur_prompt
         self.config_data["prompt_preset"] = cur_preset
-        if cur_preset == "✏️ 自由定制" or cur_prompt not in DEFAULT_PROMPTS.values():
+        if cur_preset == CUSTOM_PRESET_KEY or cur_prompt not in DEFAULT_PROMPTS.values():
             self.config_data["custom_prompt"] = cur_prompt
 
         self.config_data["whitelist_mode"] = bool(self.whitelistPage.swWlMode.isChecked())
@@ -941,18 +1226,21 @@ class WeChatBotGUI(MSFluentWindow):
         ]
 
         old_kb = (
-            self.config_data.get("knowledge_base")
+            dict(self.config_data.get("knowledge_base"))
             if isinstance(self.config_data.get("knowledge_base"), dict)
             else {}
         )
-        self.config_data["knowledge_base"] = {
+        old_kb.update({
             "enabled": bool(self.kbPage.swKbEnabled.isChecked()),
-            "direct_threshold": int(old_kb.get("direct_threshold", 3000)),
-            "top_k": max(1, min(8, int(self.kbPage.spinKbTopK.value()))),
-            "max_context_chars": max(
-                500, min(6000, int(self.kbPage.spinKbMaxChars.value()))
+            "direct_threshold": _safe_int(
+                old_kb.get("direct_threshold", 3000), 3000, 0, 100000
             ),
-        }
+            "top_k": _safe_int(self.kbPage.spinKbTopK.value(), 3, 1, 8),
+            "max_context_chars": _safe_int(
+                self.kbPage.spinKbMaxChars.value(), 1800, 500, 6000
+            ),
+        })
+        self.config_data["knowledge_base"] = old_kb
 
         if self.save_config():
             self.refresh_kb_list()
@@ -967,15 +1255,16 @@ class WeChatBotGUI(MSFluentWindow):
     def on_prompt_text_change(self):
         cur_text = self.promptPage.txtPrompt.toPlainText().strip()
         self.promptPage.lblPromptChars.setText(f"{len(cur_text)} 字")
-        self.config_data["custom_prompt"] = cur_text
         cur_preset = self.promptPage.cboPresets.currentText()
-        if cur_preset != "✏️ 自由定制":
-            if cur_preset in DEFAULT_PROMPTS and cur_text != DEFAULT_PROMPTS[cur_preset].strip():
-                self.promptPage.cboPresets.blockSignals(True)
-                idx = self.promptPage.cboPresets.findText("✏️ 自由定制")
-                if idx >= 0:
-                    self.promptPage.cboPresets.setCurrentIndex(idx)
-                self.promptPage.cboPresets.blockSignals(False)
+        if cur_preset == CUSTOM_PRESET_KEY:
+            self.config_data["custom_prompt"] = cur_text
+        elif cur_preset in DEFAULT_PROMPTS and cur_text != DEFAULT_PROMPTS[cur_preset].strip():
+            self.config_data["custom_prompt"] = cur_text
+            self.promptPage.cboPresets.blockSignals(True)
+            idx = self.promptPage.cboPresets.findText(CUSTOM_PRESET_KEY)
+            if idx >= 0:
+                self.promptPage.cboPresets.setCurrentIndex(idx)
+            self.promptPage.cboPresets.blockSignals(False)
 
     def on_preset_change(self, name: str):
         cur_text = self.promptPage.txtPrompt.toPlainText().strip()
@@ -1002,6 +1291,19 @@ class WeChatBotGUI(MSFluentWindow):
             self.promptPage.txtPrompt.blockSignals(False)
             self.promptPage.lblPromptChars.setText(f"{len(val)} 字")
 
+    def _sync_personas_table_heights(self):
+        tbl = self.promptPage.tblPersonas
+        if tbl.columnWidth(1) >= 200:
+            tbl.resizeRowsToContents()
+            for r in range(tbl.rowCount()):
+                tbl.setRowHeight(r, max(40, tbl.rowHeight(r) + 10))
+        else:
+            for r in range(tbl.rowCount()):
+                tbl.setRowHeight(r, 48)
+        header_h = tbl.horizontalHeader().height() or 36
+        rows_h = sum(tbl.rowHeight(r) for r in range(tbl.rowCount()))
+        tbl.setMinimumHeight(max(255, min(420, header_h + rows_h + 16)))
+
     def refresh_friend_personas_table(self):
         fp = self.config_data.get("friend_personas")
         if not isinstance(fp, dict):
@@ -1011,10 +1313,7 @@ class WeChatBotGUI(MSFluentWindow):
         for row, (friend, desc) in enumerate(fp.items()):
             tbl.setItem(row, 0, QTableWidgetItem(str(friend)))
             tbl.setItem(row, 1, QTableWidgetItem(str(desc)))
-        tbl.resizeRowsToContents()
-        header_h = tbl.horizontalHeader().height() or 36
-        rows_h = sum(tbl.rowHeight(r) for r in range(tbl.rowCount()))
-        tbl.setMinimumHeight(max(255, min(420, header_h + rows_h + 12)))
+        self._sync_personas_table_heights()
 
     def add_friend_persona(self):
         wl = list(self.config_data.get("whitelist") or [])
@@ -1023,16 +1322,27 @@ class WeChatBotGUI(MSFluentWindow):
             persona_templates=PERSONA_QUICK_TEMPLATES,
             parent=self,
         )
-        if dlg.exec():
-            friend, desc = dlg.get_persona_data()
-            fp = self.config_data.get("friend_personas")
-            if not isinstance(fp, dict):
-                fp = {}
-            fp[friend] = desc
-            self.config_data["friend_personas"] = fp
-            if self.save_config():
-                self.refresh_friend_personas_table()
-                self._toast_success("已添加专属人设", f"已为【{friend}】设置专属风格。")
+        try:
+            if dlg.exec():
+                friend, desc = dlg.get_persona_data()
+                fp = self.config_data.get("friend_personas")
+                old_fp = dict(fp) if isinstance(fp, dict) else {}
+                if friend in old_fp:
+                    if not self._confirm_action(
+                        "覆盖确认",
+                        f"好友【{friend}】已存在专属人设，确定要覆盖原有人设吗？",
+                    ):
+                        return
+                new_fp = dict(old_fp)
+                new_fp[friend] = desc
+                self.config_data["friend_personas"] = new_fp
+                if self.save_config():
+                    self.refresh_friend_personas_table()
+                    self._toast_success("已添加专属人设", f"已为【{friend}】设置专属风格。")
+                else:
+                    self.config_data["friend_personas"] = old_fp
+        finally:
+            dlg.deleteLater()
 
     def edit_friend_persona(self):
         tbl = self.promptPage.tblPersonas
@@ -1049,16 +1359,21 @@ class WeChatBotGUI(MSFluentWindow):
             persona_templates=PERSONA_QUICK_TEMPLATES,
             parent=self,
         )
-        if dlg.exec():
-            _, new_desc = dlg.get_persona_data()
-            fp = self.config_data.get("friend_personas")
-            if not isinstance(fp, dict):
-                fp = {}
-            fp[friend] = new_desc
-            self.config_data["friend_personas"] = fp
-            if self.save_config():
-                self.refresh_friend_personas_table()
-                self._toast_success("已更新人设", f"【{friend}】专属人设已更新。")
+        try:
+            if dlg.exec():
+                _, new_desc = dlg.get_persona_data()
+                fp = self.config_data.get("friend_personas")
+                old_fp = dict(fp) if isinstance(fp, dict) else {}
+                new_fp = dict(old_fp)
+                new_fp[friend] = new_desc
+                self.config_data["friend_personas"] = new_fp
+                if self.save_config():
+                    self.refresh_friend_personas_table()
+                    self._toast_success("已更新人设", f"【{friend}】专属人设已更新。")
+                else:
+                    self.config_data["friend_personas"] = old_fp
+        finally:
+            dlg.deleteLater()
 
     def delete_friend_persona(self):
         tbl = self.promptPage.tblPersonas
@@ -1071,10 +1386,13 @@ class WeChatBotGUI(MSFluentWindow):
             return
         fp = self.config_data.get("friend_personas")
         if isinstance(fp, dict) and friend in fp:
+            old_fp = dict(fp)
             del fp[friend]
-            self.save_config()
-            self.refresh_friend_personas_table()
-            self._toast_info("已删除", f"已移除【{friend}】的专属人设。")
+            if self.save_config():
+                self.refresh_friend_personas_table()
+                self._toast_info("已删除", f"已移除【{friend}】的专属人设。")
+            else:
+                self.config_data["friend_personas"] = old_fp
 
     # ------------------------------------------------------------------
     # Whitelist / Blacklist handlers
@@ -1085,18 +1403,31 @@ class WeChatBotGUI(MSFluentWindow):
             return
         if val not in self.config_data["whitelist"]:
             self.config_data["whitelist"].append(val)
-            self.whitelistPage.listWl.addItem(val)
-            self.save_config()
-        self.whitelistPage.entAddWl.clear()
+            if self.save_config():
+                self.whitelistPage.listWl.addItem(val)
+                self.whitelistPage.entAddWl.clear()
+            else:
+                self.config_data["whitelist"].remove(val)
+        else:
+            self.whitelistPage.entAddWl.clear()
 
     def del_whitelist(self):
         row = self.whitelistPage.listWl.currentRow()
         if row < 0:
             return
-        item = self.whitelistPage.listWl.takeItem(row)
-        if item and item.text() in self.config_data["whitelist"]:
-            self.config_data["whitelist"].remove(item.text())
-            self.save_config()
+        item = self.whitelistPage.listWl.item(row)
+        if not item:
+            return
+        val = item.text()
+        old_wl = list(self.config_data["whitelist"])
+        if val in self.config_data["whitelist"]:
+            self.config_data["whitelist"].remove(val)
+            if self.save_config():
+                self.whitelistPage.listWl.takeItem(row)
+            else:
+                self.config_data["whitelist"] = old_wl
+        else:
+            self.whitelistPage.listWl.takeItem(row)
 
     def add_blacklist(self):
         val = self.whitelistPage.entAddBl.text().strip()
@@ -1104,18 +1435,31 @@ class WeChatBotGUI(MSFluentWindow):
             return
         if val not in self.config_data["blacklist"]:
             self.config_data["blacklist"].append(val)
-            self.whitelistPage.listBl.addItem(val)
-            self.save_config()
-        self.whitelistPage.entAddBl.clear()
+            if self.save_config():
+                self.whitelistPage.listBl.addItem(val)
+                self.whitelistPage.entAddBl.clear()
+            else:
+                self.config_data["blacklist"].remove(val)
+        else:
+            self.whitelistPage.entAddBl.clear()
 
     def del_blacklist(self):
         row = self.whitelistPage.listBl.currentRow()
         if row < 0:
             return
-        item = self.whitelistPage.listBl.takeItem(row)
-        if item and item.text() in self.config_data["blacklist"]:
-            self.config_data["blacklist"].remove(item.text())
-            self.save_config()
+        item = self.whitelistPage.listBl.item(row)
+        if not item:
+            return
+        val = item.text()
+        old_bl = list(self.config_data["blacklist"])
+        if val in self.config_data["blacklist"]:
+            self.config_data["blacklist"].remove(val)
+            if self.save_config():
+                self.whitelistPage.listBl.takeItem(row)
+            else:
+                self.config_data["blacklist"] = old_bl
+        else:
+            self.whitelistPage.listBl.takeItem(row)
 
     # ------------------------------------------------------------------
     # Knowledge base handlers
@@ -1166,7 +1510,9 @@ class WeChatBotGUI(MSFluentWindow):
             tbl.setItem(r, 5, added_item)
 
         kb_cfg = self.config_data.get("knowledge_base") or {}
-        stats = mgr.get_stats(direct_threshold=kb_cfg.get("direct_threshold", 3000))
+        stats = mgr.get_stats(
+            direct_threshold=_safe_int(kb_cfg.get("direct_threshold", 3000), 3000, 0, 100000)
+        )
         mode_map = {
             "empty": "空库(未生效)",
             "direct": "小文档直通全量",
@@ -1228,17 +1574,20 @@ class WeChatBotGUI(MSFluentWindow):
             self._alert_error("错误", "知识库核心模块 knowledge_base.py 未加载！")
             return
         dlg = NewNoteDialog(self)
-        if dlg.exec():
-            title, body = dlg.get_note_data()
-            try:
-                doc = kb_engine.get_manager().add_text_note(title, body)
-                self.refresh_kb_list()
-                self._toast_success(
-                    "保存成功",
-                    f"已保存笔记【{doc['name']}】({doc['char_count']} 字)，AI 回复已自动生效！",
-                )
-            except Exception as e:
-                self._alert_error("保存失败", str(e))
+        try:
+            if dlg.exec():
+                title, body = dlg.get_note_data()
+                try:
+                    doc = kb_engine.get_manager().add_text_note(title, body)
+                    self.refresh_kb_list()
+                    self._toast_success(
+                        "保存成功",
+                        f"已保存笔记【{doc['name']}】({doc['char_count']} 字)，AI 回复已自动生效！",
+                    )
+                except Exception as e:
+                    self._alert_error("保存失败", str(e))
+        finally:
+            dlg.deleteLater()
 
     def kb_toggle_selected(self):
         if kb_engine is None:
@@ -1247,13 +1596,16 @@ class WeChatBotGUI(MSFluentWindow):
         if not doc_id:
             self._toast_info("提示", "请先在列表中选中一份文档。")
             return
-        kb_engine.get_manager().toggle_document(doc_id)
-        self.refresh_kb_list()
-        for r in range(self.kbPage.tblKb.rowCount()):
-            item = self.kbPage.tblKb.item(r, 1)
-            if item and item.data(Qt.UserRole) == doc_id:
-                self.kbPage.tblKb.selectRow(r)
-                break
+        try:
+            kb_engine.get_manager().toggle_document(doc_id)
+            self.refresh_kb_list()
+            for r in range(self.kbPage.tblKb.rowCount()):
+                item = self.kbPage.tblKb.item(r, 1)
+                if item and item.data(Qt.UserRole) == doc_id:
+                    self.kbPage.tblKb.selectRow(r)
+                    break
+        except Exception as e:
+            self._alert_error("操作失败", f"切换文档启用状态失败: {e}")
 
     def kb_preview_selected(self):
         if kb_engine is None:
@@ -1266,7 +1618,10 @@ class WeChatBotGUI(MSFluentWindow):
         if not doc:
             return
         dlg = ChunkPreviewDialog(doc, self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def kb_delete_selected(self):
         if kb_engine is None:
@@ -1282,9 +1637,12 @@ class WeChatBotGUI(MSFluentWindow):
             f"确定要从知识库中删除【{doc_name}】吗？\n（不会影响您电脑原位置的源文件）",
         ):
             return
-        kb_engine.get_manager().delete_document(doc_id)
-        self.refresh_kb_list()
-        self._toast_info("已删除", f"知识库文档【{doc_name}】已移除。")
+        try:
+            kb_engine.get_manager().delete_document(doc_id)
+            self.refresh_kb_list()
+            self._toast_info("已删除", f"知识库文档【{doc_name}】已移除。")
+        except Exception as e:
+            self._alert_error("删除失败", f"移除知识库文档失败: {e}")
 
     def kb_open_folder(self):
         if kb_engine is None:
@@ -1305,7 +1663,11 @@ class WeChatBotGUI(MSFluentWindow):
             return
         self.save_ui_to_config(show_msg=False)
         kb_cfg = self.config_data.get("knowledge_base") or {}
-        res = kb_engine.retrieve_for_query(q, kb_cfg)
+        try:
+            res = kb_engine.retrieve_for_query(q, kb_cfg)
+        except Exception as e:
+            self._alert_error("检索失败", f"知识库检索异常: {e}")
+            return
 
         mode = res.get("mode", "")
         ms = res.get("elapsed_ms", 0)
@@ -1357,17 +1719,22 @@ class WeChatBotGUI(MSFluentWindow):
                 )
                 self.sandboxPage.lblImgThumb.setPixmap(scaled)
                 self.sandboxPage.lblImgThumb.show()
+            else:
+                self.sandboxPage.lblImgThumb.clear()
+                self.sandboxPage.lblImgThumb.hide()
 
     def clear_sandbox_image(self):
         self.sandbox_img_path = ""
         self.sandboxPage.lblTestImg.setText(
             "未附带图片（选择本地图片可测试视觉模型看图回复）"
         )
-        self.sandboxPage.lblTestImg.setTextColor("#5c5c5c", "#a1a1aa")
+        self.sandboxPage.lblTestImg.clearTextColor()
         self.sandboxPage.lblImgThumb.clear()
         self.sandboxPage.lblImgThumb.hide()
 
     def run_sandbox_test(self):
+        if not self.sandboxPage.btnRunTest.isEnabled():
+            return
         sender = self.sandboxPage.entTestSender.text().strip() or "测试好友"
         msg = self.sandboxPage.entTestMsg.text().strip()
         img_path = self.sandbox_img_path or ""
@@ -1382,7 +1749,7 @@ class WeChatBotGUI(MSFluentWindow):
             oa.get("api_base") or "https://api.xiaomimimo.com/v1"
         ).strip().rstrip("/")
         model = oa.get("model") or "mimo-v2.6-flash"
-        temperature = float(oa.get("temperature", 0.7))
+        temperature = _safe_float(oa.get("temperature", 0.7), 0.7, 0.0, 2.0)
 
         if not api_key:
             self.sandboxPage.txtTestOut.setPlainText(
@@ -1476,17 +1843,36 @@ class WeChatBotGUI(MSFluentWindow):
             user_content = msg
             img_status_line = ""
             req_timeout = 12
-            if img_path and mv_engine is not None:
-                try:
-                    data_url, _ = mv_engine.encode_image_file_to_data_url(img_path)
-                    user_content = mv_engine.build_multimodal_user_content(
-                        msg, [{"data_url": data_url}]
-                    )
-                    img_status_line = f"\n[🖼️ 附带图片: {os.path.basename(img_path)}]"
-                    req_timeout = 25
-                except Exception as e:
-                    img_status_line = f"\n[⚠️ 图片编码失败: {e}]"
+            img_encoded_ok = False
+            if img_path:
+                if mv_engine is None:
+                    img_status_line = "\n[⚠️ 未加载多模态视觉模块 media_vision.py，无法发送图片]"
+                else:
+                    try:
+                        data_url, _ = mv_engine.encode_image_file_to_data_url(img_path)
+                        user_content = mv_engine.build_multimodal_user_content(
+                            msg, [{"data_url": data_url}]
+                        )
+                        img_status_line = f"\n[🖼️ 附带图片: {os.path.basename(img_path)}]"
+                        req_timeout = 25
+                        img_encoded_ok = True
+                    except Exception as e:
+                        img_status_line = f"\n[⚠️ 图片编码失败: {e}]"
 
+            if not msg and not img_encoded_ok:
+                result_text = (
+                    "❌ 测试未发出：当前未输入文字且测试图片读取/编码失败，请重新选择有效图片或输入文字。"
+                    f"{img_status_line}"
+                )
+                if self.is_monitoring:
+                    try:
+                        self._signals.sandboxFinished.emit(result_text)
+                    except RuntimeError:
+                        pass
+                return
+
+            include_prefix_snap = bool(self.config_data.get("include_prefix", False))
+            reply_prefix_snap = str(self.config_data.get("reply_prefix", "") or "")
             payload = {
                 "model": model,
                 "messages": [
@@ -1502,10 +1888,18 @@ class WeChatBotGUI(MSFluentWindow):
                 if res.status_code == 200:
                     data = res.json()
                     raw_reply = data["choices"][0]["message"]["content"] or ""
-                    reply = re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL)
-                    reply = re.sub(r"^[（(][^）)]*[）)]\s*", "", reply)
-                    reply = re.sub(r"\s*[（(][^）)]*[）)]$", "", reply)
-                    reply = reply.strip().strip('"').strip("“").strip("”")
+                    reply = re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL | re.IGNORECASE)
+                    reply = re.sub(r"<think>.*$", "", reply, flags=re.DOTALL | re.IGNORECASE)
+                    reply = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", reply)
+                    reply = re.sub(r"\*\*(.+?)\*\*", r"\1", reply, flags=re.DOTALL)
+                    reply = re.sub(r"__(.+?)__", r"\1", reply, flags=re.DOTALL)
+                    reply = re.sub(r"`([^`]+)`", r"\1", reply)
+                    reply = reply.strip()
+                    if (reply.startswith('"') and reply.endswith('"')) or (reply.startswith("“") and reply.endswith("”")):
+                        if len(reply) >= 2:
+                            reply = reply[1:-1].strip()
+                    if include_prefix_snap and reply_prefix_snap and reply:
+                        reply = f"{reply_prefix_snap}{reply}"
                     dur = round(time.time() - t0, 2)
                     if persona_desc and not is_default_fallback:
                         persona_tag = f"\n[🎭 专属人设: 已命中「{matched_key}」（最高优先级覆盖）]"
@@ -1528,7 +1922,10 @@ class WeChatBotGUI(MSFluentWindow):
                 result_text = f"❌ 请求大模型出错: {e}"
 
             if self.is_monitoring:
-                self._signals.sandboxFinished.emit(result_text)
+                try:
+                    self._signals.sandboxFinished.emit(result_text)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1590,7 +1987,7 @@ class WeChatBotGUI(MSFluentWindow):
             except Exception:
                 exe_str = ""
 
-            # 1. 严格排除所有形态的 GUI 控制中心 (GUI 绝对豁免，优先判定)
+            # 1. 严格排除所有形态的 GUI 控制中心 (仅匹配进程名与脚本文件名，避免误伤安装目录名)
             gui_keywords = [
                 "gui",
                 "控制中心",
@@ -1600,7 +1997,14 @@ class WeChatBotGUI(MSFluentWindow):
                 "微信ai回复（开发版）",
                 "微信ai回复-开发版",
             ]
-            if any(k in name or k in cmd_str or k in exe_str for k in gui_keywords):
+            exe_base = os.path.basename(exe_str) if exe_str else ""
+            arg_bases = [
+                os.path.basename(str(c).strip().strip('"')).lower()
+                for c in cmdline
+                if c is not None
+            ]
+            target_names = [name, exe_base, *arg_bases]
+            if any(k in t for t in target_names if t for k in gui_keywords):
                 return False
 
             # 2. 严格排除稳定版与其它无关进程
@@ -1612,38 +2016,55 @@ class WeChatBotGUI(MSFluentWindow):
                 return False
 
             ws_norm = os.path.normcase(os.path.abspath(WORKSPACE_DIR))
-            ws_is_closed = "闭源" in ws_norm
 
-            # 3. 精准命中当前工作目录的开发版后台守护核心 (源码模式与打包模式，防止多目录串杀)
-            if "wechat_ai_bot_dev.py" in cmd_str:
-                matched_script_arg = False
+            # 3. 精准命中当前工作目录的开发版后台守护核心 (源码模式与打包模式，严格目录全等防多目录串杀)
+            if "python" in name:
+                script_arg = None
+                skip_next = False
                 for arg in cmdline[1:]:
-                    arg_s = str(arg).strip().strip('"')
-                    if arg_s.lower().endswith("wechat_ai_bot_dev.py"):
-                        matched_script_arg = True
-                        if os.path.isabs(arg_s):
-                            arg_dir = os.path.normcase(os.path.dirname(os.path.abspath(arg_s)))
-                            return arg_dir == ws_norm
+                    s = str(arg).strip().strip('"')
+                    if not s:
+                        continue
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if s in ("-m", "-c"):
+                        script_arg = None
+                        break
+                    if s in ("-W", "-X", "-Q"):
+                        skip_next = True
+                        continue
+                    if s.startswith("-"):
+                        continue
+                    script_arg = s
+                    break
+                if not script_arg or os.path.basename(script_arg).lower() != "wechat_ai_bot_dev.py":
+                    return False
+                if os.path.isabs(script_arg):
+                    arg_dir = os.path.normcase(os.path.dirname(os.path.abspath(script_arg)))
+                    return arg_dir == ws_norm
                 try:
-                    cwd_norm = os.path.normcase(os.path.abspath(proc.cwd()))
-                    return cwd_norm == ws_norm
+                    cwd_norm = os.path.abspath(proc.cwd())
+                    resolved = os.path.normcase(
+                        os.path.dirname(os.path.abspath(os.path.join(cwd_norm, script_arg)))
+                    )
+                    return resolved == ws_norm
                 except Exception:
-                    if matched_script_arg:
-                        return ws_is_closed == ("闭源" in cmd_str or "闭源" in exe_str)
                     return False
 
             if "wechat_ai_bot" in name:
                 if exe_str:
                     exe_dir = os.path.normcase(os.path.dirname(os.path.abspath(exe_str)))
                     return exe_dir == ws_norm
-                return ws_norm in cmd_str
+                return False
         except Exception:
             pass
         return False
 
     def is_bot_running(self):
         my_pid = os.getpid()
-        cached_pid = self._cached_bot_pid
+        with self._bot_pid_lock:
+            cached_pid = self._cached_bot_pid
         if cached_pid and cached_pid != my_pid:
             try:
                 if psutil.pid_exists(cached_pid):
@@ -1652,8 +2073,9 @@ class WeChatBotGUI(MSFluentWindow):
                         return True, cached_pid
             except Exception:
                 pass
-            if self._cached_bot_pid == cached_pid:
-                self._cached_bot_pid = None
+            with self._bot_pid_lock:
+                if self._cached_bot_pid == cached_pid:
+                    self._cached_bot_pid = None
 
         if os.path.exists(PID_FILE):
             try:
@@ -1664,7 +2086,8 @@ class WeChatBotGUI(MSFluentWindow):
                     if pid != my_pid and psutil.pid_exists(pid):
                         p = psutil.Process(pid)
                         if self.is_target_bot_process(p):
-                            self._cached_bot_pid = pid
+                            with self._bot_pid_lock:
+                                self._cached_bot_pid = pid
                             return True, pid
             except Exception:
                 pass
@@ -1673,17 +2096,43 @@ class WeChatBotGUI(MSFluentWindow):
             try:
                 proc = psutil.Process(pid)
                 if self.is_target_bot_process(proc):
-                    self._cached_bot_pid = pid
+                    with self._bot_pid_lock:
+                        self._cached_bot_pid = pid
                     return True, pid
             except Exception:
                 pass
         return False, None
 
-    def kill_bot_processes(self):
+    @staticmethod
+    def _stop_proc_gracefully(proc) -> bool:
+        try:
+            proc.terminate()
+        except psutil.NoSuchProcess:
+            return True
+        except Exception:
+            return False
+        try:
+            proc.wait(timeout=0.8)
+            return True
+        except psutil.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+                return True
+            except psutil.NoSuchProcess:
+                return True
+            except Exception:
+                return False
+        except Exception:
+            return False
+
+    def kill_bot_processes(self) -> bool:
         my_pid = os.getpid()
-        self._cached_bot_pid = None
-        killed_procs = []
+        with self._bot_pid_lock:
+            self._cached_bot_pid = None
+        all_stopped = True
         if os.path.exists(PID_FILE):
+            pid_removed_ok = True
             try:
                 with open(PID_FILE, "r", encoding="utf-8") as f:
                     pid_str = f.read().strip()
@@ -1692,26 +2141,27 @@ class WeChatBotGUI(MSFluentWindow):
                     if pid != my_pid and psutil.pid_exists(pid):
                         p = psutil.Process(pid)
                         if self.is_target_bot_process(p):
-                            p.kill()
-                            killed_procs.append(p)
+                            if not self._stop_proc_gracefully(p):
+                                pid_removed_ok = False
+                                all_stopped = False
             except Exception:
                 pass
-            try:
-                os.remove(PID_FILE)
-            except Exception:
-                pass
+            if pid_removed_ok:
+                try:
+                    os.remove(PID_FILE)
+                except Exception:
+                    pass
 
         for pid in self._iter_candidate_pids():
             try:
                 proc = psutil.Process(pid)
                 if self.is_target_bot_process(proc):
-                    proc.kill()
-                    killed_procs.append(proc)
+                    if not self._stop_proc_gracefully(proc):
+                        all_stopped = False
             except Exception:
                 pass
 
-        if killed_procs:
-            psutil.wait_procs(killed_procs, timeout=1.5)
+        return all_stopped
 
     def _set_bot_buttons_enabled(self, enabled: bool):
         self.homePage.btnStart.setEnabled(enabled)
@@ -1746,31 +2196,56 @@ class WeChatBotGUI(MSFluentWindow):
                 if not os.path.exists(bot_exe):
                     bot_exe = os.path.join(WORKSPACE_DIR, "wechat_ai_bot.exe")
                 if os.path.exists(bot_exe):
-                    ret = ctypes.windll.shell32.ShellExecuteW(
-                        0, "open", bot_exe, None, WORKSPACE_DIR, SW_HIDE
+                    ret = int(
+                        _shell32.ShellExecuteW(
+                            None, "open", bot_exe, None, WORKSPACE_DIR, SW_HIDE
+                        )
+                        or 0
+                    )
+                elif getattr(sys, "frozen", False):
+                    raise FileNotFoundError(
+                        "未找到后台守护程序 wechat_ai_bot_dev.exe（打包目录不完整），无法启动！"
                     )
                 else:
+                    if not os.path.exists(BOT_SCRIPT):
+                        raise FileNotFoundError(f"未找到后台脚本：{BOT_SCRIPT}")
                     py_exe = sys.executable
                     pyw_exe = re.sub(
                         r"python\.exe$", "pythonw.exe", py_exe, flags=re.IGNORECASE
                     )
                     launch_exe = pyw_exe if os.path.exists(pyw_exe) else py_exe
-                    ret = ctypes.windll.shell32.ShellExecuteW(
-                        0,
-                        "open",
-                        launch_exe,
-                        f'"{BOT_SCRIPT}"',
-                        WORKSPACE_DIR,
-                        SW_HIDE,
+                    ret = int(
+                        _shell32.ShellExecuteW(
+                            None,
+                            "open",
+                            launch_exe,
+                            f'"{BOT_SCRIPT}"',
+                            WORKSPACE_DIR,
+                            SW_HIDE,
+                        )
+                        or 0
                     )
 
-                time.sleep(0.6)
                 if ret > 32:
-                    msg = (
-                        "success",
-                        "启动成功",
-                        "微信 AI 自动回复守护进程已在后台静默启动（无黑框模式）！",
-                    )
+                    alive = False
+                    for _ in range(10):
+                        time.sleep(0.15)
+                        running, _ = self.is_bot_running()
+                        if running:
+                            alive = True
+                            break
+                    if alive:
+                        msg = (
+                            "success",
+                            "启动成功",
+                            "微信 AI 自动回复守护进程已在后台静默启动（无黑框模式）！",
+                        )
+                    else:
+                        msg = (
+                            "error",
+                            "启动异常",
+                            "进程拉起后很快退出，请点击“打开日志文件”排查是否缺少依赖或环境异常。",
+                        )
                 else:
                     msg = ("error", "启动失败", f"启动守护进程失败，系统返回码: {ret}")
             except Exception as e:
@@ -1780,7 +2255,10 @@ class WeChatBotGUI(MSFluentWindow):
                     _ole32.CoUninitialize()
 
             if self.is_monitoring:
-                self._signals.botActionFinished.emit(*msg)
+                try:
+                    self._signals.botActionFinished.emit(*msg)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1794,12 +2272,23 @@ class WeChatBotGUI(MSFluentWindow):
             try:
                 self.kill_bot_processes()
                 time.sleep(0.3)
-                msg = ("info", "已停止", "已停止所有微信 AI 自动回复后台守护进程。")
+                still_running, pid = self.is_bot_running()
+                if still_running:
+                    msg = (
+                        "error",
+                        "停止受阻",
+                        f"后台进程 (PID {pid}) 未能终止（可能以更高权限运行），请以管理员身份重试或手动结束进程。",
+                    )
+                else:
+                    msg = ("info", "已停止", "已停止所有微信 AI 自动回复后台守护进程。")
             except Exception as e:
                 msg = ("error", "错误", f"停止失败: {e}")
 
             if self.is_monitoring:
-                self._signals.botActionFinished.emit(*msg)
+                try:
+                    self._signals.botActionFinished.emit(*msg)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1815,9 +2304,7 @@ class WeChatBotGUI(MSFluentWindow):
             rect = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             is_iconic = bool(user32.IsIconic(hwnd))
-            is_truly_offscreen = (not is_iconic) and (
-                rect.left < -500 or rect.top < -500
-            )
+            is_truly_offscreen = (not is_iconic) and _is_rect_offscreen(rect)
 
             if is_truly_offscreen:
                 x, y, w, h = self._sanitize_window_rect(
@@ -1828,12 +2315,12 @@ class WeChatBotGUI(MSFluentWindow):
                 user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0040 | 0x0010)
                 self._last_ui_offscreen = False
                 self.homePage.btnHideWx.setText("隐藏微信至离屏")
-                self.homePage.btnHideWx.setIcon(FluentIcon.HIDE)
+                self.homePage.btnHideWx.setIconName("hide")
                 self._toast_success(
                     "已召回微信", f"已还原到桌面 ({x}, {y})，尺寸 {w}x{h}"
                 )
             else:
-                if not is_iconic and rect.left >= -500 and rect.top >= -500:
+                if not is_iconic and not _is_rect_offscreen(rect):
                     w = rect.right - rect.left
                     h = rect.bottom - rect.top
                     if w >= 400 and h >= 300:
@@ -1853,12 +2340,13 @@ class WeChatBotGUI(MSFluentWindow):
                 _, _, w, h = self._sanitize_window_rect(
                     self.config_data.get("saved_window_rect")
                 )
+                off_x, off_y = _compute_offscreen_origin(w, h)
 
                 user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                user32.SetWindowPos(hwnd, 0, -3000, -3000, w, h, 0x0040 | 0x0010)
+                user32.SetWindowPos(hwnd, 0, off_x, off_y, w, h, 0x0040 | 0x0010)
                 self._last_ui_offscreen = True
                 self.homePage.btnHideWx.setText("召唤微信回桌面")
-                self.homePage.btnHideWx.setIcon(FluentIcon.VIEW)
+                self.homePage.btnHideWx.setIconName("view")
                 self._toast_success(
                     "已隐藏至离屏",
                     "微信已移入离屏隐形空间，桌面零占位，后台 AI 依然全速秒回！",
@@ -1872,9 +2360,10 @@ class WeChatBotGUI(MSFluentWindow):
                 with open(LOG_FILE, "w", encoding="utf-8") as f:
                     f.write("")
                 self.log_pos = 0
+                self._log_gen += 1
             self.homePage.txtLog.clear()
-        except Exception:
-            pass
+        except Exception as e:
+            self._alert_error("清空失败", f"无法清空日志文件（可能正被占用）: {e}")
 
     def open_log_file(self):
         if not os.path.exists(LOG_FILE):
@@ -1892,17 +2381,20 @@ class WeChatBotGUI(MSFluentWindow):
 
     def create_desktop_shortcut(self):
         try:
-            shortcut_name = "微信AI自动回复_开发版.lnk"
+            shortcut_name = "微信AI自动回复_PureQt.lnk"
             exe_path = ""
-            for cand in (
-                "微信AI自动回复.exe",
-                "微信AI回复(开发版).exe",
-                "微信AI控制中心.exe",
-            ):
-                p = os.path.join(WORKSPACE_DIR, cand)
-                if os.path.exists(p):
-                    exe_path = p
-                    break
+            if getattr(sys, "frozen", False):
+                exe_path = sys.executable
+            else:
+                for cand in (
+                    "微信AI自动回复.exe",
+                    "微信AI回复(开发版).exe",
+                    "微信AI控制中心.exe",
+                ):
+                    p = os.path.join(WORKSPACE_DIR, cand)
+                    if os.path.exists(p):
+                        exe_path = p
+                        break
 
             gui_script = os.path.join(WORKSPACE_DIR, "wechat_bot_gui_dev.py")
             ico_path = self._resolve_icon_path()
@@ -1934,7 +2426,7 @@ class WeChatBotGUI(MSFluentWindow):
                 sc.Arguments = args
                 sc.WorkingDirectory = WORKSPACE_DIR
                 sc.IconLocation = icon
-                sc.Description = "微信AI自动回复 (Fluent)"
+                sc.Description = "微信AI自动回复 (PureQt)"
                 sc.Save()
                 created_via_com = True
             except Exception:
@@ -1950,7 +2442,7 @@ class WeChatBotGUI(MSFluentWindow):
                     f"oShortcut.Arguments = {vbs_args}\n"
                     f'oShortcut.WorkingDirectory = "{WORKSPACE_DIR}"\n'
                     f'oShortcut.IconLocation = "{icon}"\n'
-                    'oShortcut.Description = "微信AI自动回复 (Fluent)"\n'
+                    'oShortcut.Description = "微信AI自动回复 (PureQt)"\n'
                     "oShortcut.Save\n"
                 )
                 tmp_vbs = os.path.join(tempfile.gettempdir(), "_tmp_sc.vbs")
@@ -1992,9 +2484,7 @@ class WeChatBotGUI(MSFluentWindow):
                         rect = wintypes.RECT()
                         user32.GetWindowRect(hwnd, ctypes.byref(rect))
                         is_iconic = bool(user32.IsIconic(hwnd))
-                        wx_offscreen = (not is_iconic) and (
-                            rect.left < -500 or rect.top < -500
-                        )
+                        wx_offscreen = (not is_iconic) and _is_rect_offscreen(rect)
                     else:
                         wx_text = "🔴 未检测到窗口 (请先登录打开微信)"
                         wx_color = "#d83b01"
@@ -2015,9 +2505,11 @@ class WeChatBotGUI(MSFluentWindow):
                     bot_color = "#777777"
 
                 new_logs = ""
+                log_gen = self._log_gen
                 if os.path.exists(LOG_FILE):
                     try:
                         with self._log_lock:
+                            log_gen = self._log_gen
                             file_size = os.path.getsize(LOG_FILE)
                             if file_size < self.log_pos:
                                 self.log_pos = 0
@@ -2029,12 +2521,25 @@ class WeChatBotGUI(MSFluentWindow):
                                     else:
                                         f.seek(self.log_pos)
                                     raw = f.read(MAX_LOG_READ_BYTES)
-                                    self.log_pos = f.tell()
-                                new_logs = (
-                                    raw.decode("utf-8", errors="ignore")
-                                    .replace("\r\n", "\n")
-                                    .replace("\r", "\n")
-                                )
+                                    end_pos = f.tell()
+                                # 若 64KB 块切在 UTF-8 多字节字符（中文/Emoji）中间，回退末尾 1~3 个残缺字节
+                                trim = 0
+                                while raw and trim < 3:
+                                    try:
+                                        new_logs = raw.decode("utf-8")
+                                        break
+                                    except UnicodeDecodeError as ue:
+                                        if ue.start >= len(raw) - 3:
+                                            cut = len(raw) - ue.start
+                                            raw = raw[:ue.start]
+                                            trim += cut
+                                        else:
+                                            new_logs = raw.decode("utf-8", errors="ignore")
+                                            break
+                                else:
+                                    new_logs = raw.decode("utf-8", errors="ignore")
+                                self.log_pos = max(0, end_pos - trim)
+                                new_logs = new_logs.replace("\r\n", "\n").replace("\r", "\n")
                     except Exception:
                         pass
 
@@ -2042,7 +2547,7 @@ class WeChatBotGUI(MSFluentWindow):
                     break
                 try:
                     self._signals.monitorUpdated.emit(
-                        wx_text, wx_color, bot_text, bot_color, new_logs, wx_offscreen
+                        wx_text, wx_color, bot_text, bot_color, new_logs, wx_offscreen, log_gen
                     )
                 except Exception:
                     pass
@@ -2059,6 +2564,7 @@ class WeChatBotGUI(MSFluentWindow):
         bot_color: str,
         new_logs: str,
         wx_offscreen: bool,
+        log_gen: int = 0,
     ):
         color_pairs = {
             "#107c41": ("#107c41", "#34d399"),
@@ -2084,12 +2590,12 @@ class WeChatBotGUI(MSFluentWindow):
             self._last_ui_offscreen = wx_offscreen
             if wx_offscreen:
                 self.homePage.btnHideWx.setText("召唤微信回桌面")
-                self.homePage.btnHideWx.setIcon(FluentIcon.VIEW)
+                self.homePage.btnHideWx.setIconName("view")
             else:
                 self.homePage.btnHideWx.setText("隐藏微信至离屏")
-                self.homePage.btnHideWx.setIcon(FluentIcon.HIDE)
+                self.homePage.btnHideWx.setIconName("hide")
 
-        if new_logs:
+        if new_logs and log_gen == self._log_gen:
             txt = self.homePage.txtLog
             cursor = txt.textCursor()
             cursor.movePosition(QTextCursor.End)
@@ -2099,13 +2605,43 @@ class WeChatBotGUI(MSFluentWindow):
                 txt.ensureCursorVisible()
 
 
+_GUI_MUTEX_HANDLE = None
+
+
+def _acquire_gui_single_instance() -> bool:
+    """基于工作目录哈希创建 Windows Named Mutex，防止双击多开多个控制中心并发写配置。"""
+    global _GUI_MUTEX_HANDLE
+    try:
+        dir_hash = hashlib.md5(
+            os.path.normcase(os.path.abspath(WORKSPACE_DIR)).encode("utf-8")
+        ).hexdigest()[:12]
+        mutex_name = f"Local\\WeChatBotGUI_PureQt_{dir_hash}"
+        handle = _kernel32.CreateMutexW(None, False, mutex_name)
+        if handle and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            _kernel32.CloseHandle(handle)
+            return False
+        _GUI_MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
 if __name__ == "__main__":
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
-    setTheme(Theme.AUTO)
-    setThemeColor("#07C160")
+    theme_manager.init_auto_theme()
+    if not _acquire_gui_single_instance():
+        dlg = ConfirmDialog(
+            "控制中心已在运行",
+            "检测到当前目录的微信 AI 控制中心已经打开，请勿重复启动。",
+            ok_text="我知道了",
+            show_cancel=False,
+        )
+        dlg.exec()
+        dlg.deleteLater()
+        sys.exit(0)
     win = WeChatBotGUI()
     win.show()
     sys.exit(app.exec())

@@ -1,40 +1,41 @@
-"""Fluent Design sub-pages for the WeChat AI Auto-Reply Control Center."""
+"""Original pure PySide6 sub-pages for the WeChat AI Auto-Reply Control Center."""
+
+from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QSizePolicy,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+
+from ui.theme import build_ui_font
+
+from ui.widgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    CheckBox,
     ComboBox,
     DoubleSpinBox,
-    FluentIcon,
     IconWidget,
-    IndeterminateProgressRing,
     LineEdit,
     ListWidget,
+    ModernCheckBox,
     PasswordLineEdit,
     PlainTextEdit,
     PrimaryPushButton,
     PushButton,
     ScrollArea,
     SpinBox,
+    SpinnerWidget,
     StrongBodyLabel,
     SubtitleLabel,
-    SwitchButton,
     TableWidget,
-    setCustomStyleSheet,
+    ToggleSwitch,
 )
 
 
@@ -46,7 +47,7 @@ class HomePage(QWidget):
         self.setObjectName("homePage")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 16, 24, 20)
+        root.setContentsMargins(24, 16, 24, 18)
         root.setSpacing(14)
 
         # Page header
@@ -55,7 +56,8 @@ class HomePage(QWidget):
         header.addWidget(SubtitleLabel("控制台与实时监控", self))
         header.addWidget(
             CaptionLabel(
-                "实时监测微信客户端连接、AI 后台守护进程与消息自动回复流水", self
+                "实时监测微信客户端连接、AI 后台守护进程与消息自动回复流水",
+                self,
             )
         )
         root.addLayout(header)
@@ -68,8 +70,7 @@ class HomePage(QWidget):
         wx_lay = QHBoxLayout(self.cardWx)
         wx_lay.setContentsMargins(16, 14, 16, 14)
         wx_lay.setSpacing(12)
-        self.icoWx = IconWidget(FluentIcon.CHAT, self.cardWx)
-        self.icoWx.setFixedSize(28, 28)
+        self.icoWx = IconWidget("chat", size=28, parent=self.cardWx)
         wx_txt = QVBoxLayout()
         wx_txt.setSpacing(2)
         wx_txt.addWidget(StrongBodyLabel("微信客户端", self.cardWx))
@@ -82,8 +83,7 @@ class HomePage(QWidget):
         bot_lay = QHBoxLayout(self.cardBot)
         bot_lay.setContentsMargins(16, 14, 16, 14)
         bot_lay.setSpacing(12)
-        self.icoBot = IconWidget(FluentIcon.ROBOT, self.cardBot)
-        self.icoBot.setFixedSize(28, 28)
+        self.icoBot = IconWidget("bot", size=28, parent=self.cardBot)
         bot_txt = QVBoxLayout()
         bot_txt.setSpacing(2)
         bot_txt.addWidget(StrongBodyLabel("AI 守护进程", self.cardBot))
@@ -102,11 +102,11 @@ class HomePage(QWidget):
         act_lay.setContentsMargins(14, 12, 14, 12)
         act_lay.setSpacing(8)
 
-        self.btnStart = PrimaryPushButton(FluentIcon.PLAY, "启动 AI 自动回复", action_card)
-        self.btnStop = PushButton(FluentIcon.PAUSE, "停止守护", action_card)
-        self.btnRestart = PushButton(FluentIcon.SYNC, "重启服务", action_card)
-        self.btnHideWx = PushButton(FluentIcon.HIDE, "隐藏微信至离屏", action_card)
-        self.btnShortcut = PushButton(FluentIcon.PIN, "生成桌面快捷方式", action_card)
+        self.btnStart = PrimaryPushButton("play", "启动 AI 自动回复", action_card)
+        self.btnStop = PushButton("pause", "停止守护", action_card)
+        self.btnRestart = PushButton("sync", "重启服务", action_card)
+        self.btnHideWx = PushButton("hide", "隐藏微信至离屏", action_card)
+        self.btnShortcut = PushButton("pin", "生成桌面快捷方式", action_card)
 
         act_lay.addWidget(self.btnStart)
         act_lay.addWidget(self.btnStop)
@@ -123,9 +123,9 @@ class HomePage(QWidget):
         log_lay.setSpacing(10)
 
         log_top = QHBoxLayout()
-        log_top.setSpacing(8)
+        log_top.setSpacing(10)
         log_title_box = QVBoxLayout()
-        log_title_box.setSpacing(1)
+        log_title_box.setSpacing(2)
         log_title_box.addWidget(StrongBodyLabel("实时运行日志", log_card))
         log_title_box.addWidget(
             CaptionLabel("实时记录未读红点捕获、好友消息与 AI 回复详情", log_card)
@@ -133,10 +133,10 @@ class HomePage(QWidget):
         log_top.addLayout(log_title_box)
         log_top.addStretch(1)
 
-        self.chkAutoScroll = CheckBox("自动滚动", log_card)
+        self.chkAutoScroll = ModernCheckBox("自动滚动", log_card)
         self.chkAutoScroll.setChecked(True)
-        self.btnOpenLog = PushButton(FluentIcon.DOCUMENT, "打开日志文件", log_card)
-        self.btnClearLog = PushButton(FluentIcon.DELETE, "清空日志", log_card)
+        self.btnOpenLog = PushButton("document", "打开日志文件", log_card)
+        self.btnClearLog = PushButton("delete", "清空日志", log_card)
 
         log_top.addWidget(self.chkAutoScroll)
         log_top.addWidget(self.btnOpenLog)
@@ -144,18 +144,10 @@ class HomePage(QWidget):
         log_lay.addLayout(log_top)
 
         self.txtLog = PlainTextEdit(log_card)
+        self.txtLog.setObjectName("logViewer")
         self.txtLog.setReadOnly(True)
         self.txtLog.setMaximumBlockCount(3000)
-        self.txtLog.setFont(QFont("Consolas", 9))
-        log_qss_light = (
-            "PlainTextEdit { background-color: #18181b; color: #e4e4e7; "
-            "border: 1px solid rgba(0, 0, 0, 0.12); border-radius: 8px; padding: 8px; }"
-        )
-        log_qss_dark = (
-            "PlainTextEdit { background-color: #18181b; color: #e4e4e7; "
-            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 8px; }"
-        )
-        setCustomStyleSheet(self.txtLog, log_qss_light, log_qss_dark)
+        self.txtLog.setFont(build_ui_font(12, mono=True))
         log_lay.addWidget(self.txtLog, 1)
         root.addWidget(log_card, 1)
 
@@ -166,33 +158,31 @@ class EnginePage(ScrollArea):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("enginePage")
-        self.setWidgetResizable(True)
 
         container = QWidget(self)
+        container.setObjectName("scrollContent")
         self.setWidget(container)
-        self.enableTransparentBackground()
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(24, 16, 24, 24)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 16, 24, 18)
+        root.setSpacing(12)
 
-        # Header
         header = QVBoxLayout()
         header.setSpacing(2)
         header.addWidget(SubtitleLabel("AI 引擎与回复行为设置", container))
-        header.addWidget(
-            CaptionLabel(
-                "兼容 OpenAI 标准协议（MiMo / DeepSeek / Kimi / GPT / Ollama 等），保存后后台热加载",
-                container,
-            )
+        eng_sub = CaptionLabel(
+            "兼容 OpenAI 标准协议（MiMo / DeepSeek / Kimi / GPT / Ollama 等），保存后后台热加载",
+            container,
         )
+        eng_sub.setWordWrap(True)
+        header.addWidget(eng_sub)
         root.addLayout(header)
 
         # Card 1: API settings
         api_card = CardWidget(container)
         api_lay = QVBoxLayout(api_card)
-        api_lay.setContentsMargins(18, 16, 18, 16)
-        api_lay.setSpacing(12)
+        api_lay.setContentsMargins(18, 14, 18, 14)
+        api_lay.setSpacing(10)
         api_lay.addWidget(StrongBodyLabel("🌐 大模型通用 API 配置", api_card))
 
         row_base = QHBoxLayout()
@@ -220,7 +210,9 @@ class EnginePage(ScrollArea):
         lbl_model = BodyLabel("模型 ID (Model):", api_card)
         lbl_model.setFixedWidth(130)
         self.entModel = LineEdit(api_card)
-        self.entModel.setPlaceholderText("例如: mimo-v2.6-flash, deepseek-chat, gpt-4o-mini")
+        self.entModel.setPlaceholderText(
+            "例如: mimo-v2.6-flash, deepseek-chat, gpt-4o-mini"
+        )
         self.entModel.setClearButtonEnabled(True)
         row_model.addWidget(lbl_model)
         row_model.addWidget(self.entModel, 1)
@@ -236,6 +228,7 @@ class EnginePage(ScrollArea):
         self.spinTemp.setFixedWidth(130)
         row_temp.addWidget(lbl_temp)
         row_temp.addWidget(self.spinTemp)
+        row_temp.addSpacing(8)
         row_temp.addWidget(
             CaptionLabel("建议 0.6 ~ 0.8，越高越活泼有梗，越低越严谨稳定", api_card)
         )
@@ -247,19 +240,19 @@ class EnginePage(ScrollArea):
         # Card 2: Reply format & multimodal behavior
         beh_card = CardWidget(container)
         beh_lay = QVBoxLayout(beh_card)
-        beh_lay.setContentsMargins(18, 16, 18, 16)
-        beh_lay.setSpacing(12)
+        beh_lay.setContentsMargins(18, 14, 18, 14)
+        beh_lay.setSpacing(10)
         beh_lay.addWidget(StrongBodyLabel("⚡ 回复格式与拟人行为参数", beh_card))
 
         row_prefix = QHBoxLayout()
-        self.swPrefix = SwitchButton(beh_card)
+        self.swPrefix = ToggleSwitch(beh_card)
         self.swPrefix.setOffText("不添加前缀")
         self.swPrefix.setOnText("添加前缀标明 AI 回复")
         self.entPrefix = LineEdit(beh_card)
         self.entPrefix.setPlaceholderText("[AI自动回复] ")
         self.entPrefix.setFixedWidth(220)
         row_prefix.addWidget(self.swPrefix)
-        row_prefix.addSpacing(12)
+        row_prefix.addSpacing(14)
         row_prefix.addWidget(BodyLabel("前缀文本:", beh_card))
         row_prefix.addWidget(self.entPrefix)
         row_prefix.addStretch(1)
@@ -275,6 +268,7 @@ class EnginePage(ScrollArea):
         self.spinDelay.setFixedWidth(130)
         row_delay.addWidget(lbl_delay)
         row_delay.addWidget(self.spinDelay)
+        row_delay.addSpacing(8)
         row_delay.addWidget(
             CaptionLabel("模拟真人打字思考时间，降低高频秒回机械感", beh_card)
         )
@@ -291,6 +285,7 @@ class EnginePage(ScrollArea):
         self.spinInterval.setFixedWidth(130)
         row_interval.addWidget(lbl_interval)
         row_interval.addWidget(self.spinInterval)
+        row_interval.addSpacing(8)
         row_interval.addWidget(
             CaptionLabel("控制扫描微信未读红点的周期，默认 0.8 秒", beh_card)
         )
@@ -298,7 +293,7 @@ class EnginePage(ScrollArea):
         beh_lay.addLayout(row_interval)
 
         row_img = QHBoxLayout()
-        self.swImgVision = SwitchButton(beh_card)
+        self.swImgVision = ToggleSwitch(beh_card)
         self.swImgVision.setOffText("关闭")
         self.swImgVision.setOnText("开启")
         row_img.addWidget(self.swImgVision)
@@ -313,7 +308,7 @@ class EnginePage(ScrollArea):
         beh_lay.addLayout(row_img)
 
         row_voice = QHBoxLayout()
-        self.swVoiceText = SwitchButton(beh_card)
+        self.swVoiceText = ToggleSwitch(beh_card)
         self.swVoiceText.setOffText("关闭")
         self.swVoiceText.setOnText("开启")
         row_voice.addWidget(self.swVoiceText)
@@ -329,12 +324,9 @@ class EnginePage(ScrollArea):
 
         root.addWidget(beh_card)
 
-        # Save button row
         save_row = QHBoxLayout()
         save_row.addStretch(1)
-        self.btnSaveEngine = PrimaryPushButton(
-            FluentIcon.SAVE, "保存所有配置并生效", container
-        )
+        self.btnSaveEngine = PrimaryPushButton("save", "保存所有配置并生效", container)
         save_row.addWidget(self.btnSaveEngine)
         root.addLayout(save_row)
         root.addStretch(1)
@@ -346,15 +338,14 @@ class PromptPage(ScrollArea):
     def __init__(self, presets: list[str], parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("promptPage")
-        self.setWidgetResizable(True)
 
         container = QWidget(self)
+        container.setObjectName("scrollContent")
         self.setWidget(container)
-        self.enableTransparentBackground()
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(24, 16, 24, 24)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 16, 24, 18)
+        root.setSpacing(12)
 
         header = QVBoxLayout()
         header.setSpacing(2)
@@ -370,22 +361,20 @@ class PromptPage(ScrollArea):
         # Global prompt card
         prompt_card = CardWidget(container)
         p_lay = QVBoxLayout(prompt_card)
-        p_lay.setContentsMargins(18, 16, 18, 16)
-        p_lay.setSpacing(10)
+        p_lay.setContentsMargins(18, 14, 18, 14)
+        p_lay.setSpacing(8)
 
         top_bar = QHBoxLayout()
         top_bar.addWidget(StrongBodyLabel("🎭 预设人设风格:", prompt_card))
         self.cboPresets = ComboBox(prompt_card)
         self.cboPresets.addItems(presets)
-        self.cboPresets.setMinimumWidth(240)
+        self.cboPresets.setMinimumWidth(265)
         top_bar.addWidget(self.cboPresets)
         self.lblPromptChars = CaptionLabel("0 字", prompt_card)
         top_bar.addSpacing(8)
         top_bar.addWidget(self.lblPromptChars)
         top_bar.addStretch(1)
-        self.btnSavePrompt = PrimaryPushButton(
-            FluentIcon.SAVE, "保存人设 Prompt", prompt_card
-        )
+        self.btnSavePrompt = PrimaryPushButton("save", "保存人设 Prompt", prompt_card)
         top_bar.addWidget(self.btnSavePrompt)
         p_lay.addLayout(top_bar)
 
@@ -397,15 +386,15 @@ class PromptPage(ScrollArea):
         )
 
         self.txtPrompt = PlainTextEdit(prompt_card)
-        self.txtPrompt.setMinimumHeight(175)
+        self.txtPrompt.setMinimumHeight(165)
         p_lay.addWidget(self.txtPrompt)
         root.addWidget(prompt_card)
 
         # Per-friend persona card
         fp_card = CardWidget(container)
         fp_lay = QVBoxLayout(fp_card)
-        fp_lay.setContentsMargins(18, 16, 18, 16)
-        fp_lay.setSpacing(10)
+        fp_lay.setContentsMargins(18, 14, 18, 14)
+        fp_lay.setSpacing(8)
 
         fp_top = QHBoxLayout()
         fp_title_box = QVBoxLayout()
@@ -413,18 +402,17 @@ class PromptPage(ScrollArea):
         fp_title_box.addWidget(
             StrongBodyLabel("✨ 千人千面 · 好友专属人设 (friend_personas)", fp_card)
         )
-        fp_title_box.addWidget(
-            CaptionLabel(
-                "按好友备注名命中时优先覆盖上方全局风格；支持填「默认」作为未单独配置好友的兜底人设，保存即热生效",
-                fp_card,
-            )
+        fp_sub = CaptionLabel(
+            "按好友备注名命中时优先覆盖上方全局风格；支持填「默认」作为未单独配置好友的兜底人设，保存即热生效",
+            fp_card,
         )
-        fp_top.addLayout(fp_title_box)
-        fp_top.addStretch(1)
+        fp_sub.setWordWrap(True)
+        fp_title_box.addWidget(fp_sub)
+        fp_top.addLayout(fp_title_box, 1)
 
-        self.btnAddPersona = PushButton(FluentIcon.ADD, "新增", fp_card)
-        self.btnEditPersona = PushButton(FluentIcon.EDIT, "编辑", fp_card)
-        self.btnDelPersona = PushButton(FluentIcon.DELETE, "删除", fp_card)
+        self.btnAddPersona = PushButton("add", "新增", fp_card)
+        self.btnEditPersona = PushButton("edit", "编辑", fp_card)
+        self.btnDelPersona = PushButton("delete", "删除", fp_card)
         fp_top.addWidget(self.btnAddPersona)
         fp_top.addWidget(self.btnEditPersona)
         fp_top.addWidget(self.btnDelPersona)
@@ -438,7 +426,9 @@ class PromptPage(ScrollArea):
         self.tblPersonas.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tblPersonas.verticalHeader().setVisible(False)
         self.tblPersonas.setWordWrap(True)
-        self.tblPersonas.setMinimumHeight(255)
+        self.tblPersonas.setMinimumHeight(210)
+        self.tblPersonas.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
+        self.tblPersonas.horizontalHeader().setMinimumSectionSize(116)
         self.tblPersonas.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeToContents
         )
@@ -458,15 +448,16 @@ class WhitelistPage(QWidget):
         self.setObjectName("whitelistPage")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 16, 24, 20)
+        root.setContentsMargins(24, 18, 24, 20)
         root.setSpacing(14)
 
         header = QVBoxLayout()
-        header.setSpacing(2)
+        header.setSpacing(3)
         header.addWidget(SubtitleLabel("白名单与防扰防火墙", self))
         header.addWidget(
             CaptionLabel(
-                "严格控制允许触发 AI 回复的联系人，物理级隔离群聊、公众号与服务号", self
+                "严格控制允许触发 AI 回复的联系人，物理级隔离群聊、公众号与服务号",
+                self,
             )
         )
         root.addLayout(header)
@@ -474,10 +465,10 @@ class WhitelistPage(QWidget):
         # Top mode toggle card
         mode_card = CardWidget(self)
         mode_lay = QVBoxLayout(mode_card)
-        mode_lay.setContentsMargins(16, 12, 16, 12)
+        mode_lay.setContentsMargins(18, 14, 18, 14)
         mode_lay.setSpacing(6)
 
-        self.swWlMode = SwitchButton(mode_card)
+        self.swWlMode = ToggleSwitch(mode_card)
         self.swWlMode.setOffText("已关闭白名单模式（将回复所有单人好友，仅建议测试时使用）")
         self.swWlMode.setOnText("已开启白名单模式（仅回复下方白名单内的指定好友）")
         mode_lay.addWidget(self.swWlMode)
@@ -493,12 +484,12 @@ class WhitelistPage(QWidget):
 
         # Dual column lists
         cols = QHBoxLayout()
-        cols.setSpacing(12)
+        cols.setSpacing(14)
 
         # Left: Whitelist
         wl_card = CardWidget(self)
         wl_lay = QVBoxLayout(wl_card)
-        wl_lay.setContentsMargins(16, 14, 16, 14)
+        wl_lay.setContentsMargins(18, 15, 18, 16)
         wl_lay.setSpacing(10)
         wl_lay.addWidget(StrongBodyLabel("🟢 允许自动回复的好友白名单", wl_card))
 
@@ -506,12 +497,12 @@ class WhitelistPage(QWidget):
         wl_lay.addWidget(self.listWl, 1)
 
         wl_ctrl = QHBoxLayout()
-        wl_ctrl.setSpacing(6)
+        wl_ctrl.setSpacing(8)
         self.entAddWl = LineEdit(wl_card)
         self.entAddWl.setPlaceholderText("输入好友备注名，回车添加...")
         self.entAddWl.setClearButtonEnabled(True)
-        self.btnAddWl = PrimaryPushButton(FluentIcon.ADD, "添加", wl_card)
-        self.btnDelWl = PushButton(FluentIcon.DELETE, "删除", wl_card)
+        self.btnAddWl = PrimaryPushButton("add", "添加", wl_card)
+        self.btnDelWl = PushButton("delete", "删除", wl_card)
         wl_ctrl.addWidget(self.entAddWl, 1)
         wl_ctrl.addWidget(self.btnAddWl)
         wl_ctrl.addWidget(self.btnDelWl)
@@ -520,7 +511,7 @@ class WhitelistPage(QWidget):
         # Right: Blacklist
         bl_card = CardWidget(self)
         bl_lay = QVBoxLayout(bl_card)
-        bl_lay.setContentsMargins(16, 14, 16, 14)
+        bl_lay.setContentsMargins(18, 15, 18, 16)
         bl_lay.setSpacing(10)
         bl_lay.addWidget(
             StrongBodyLabel("🚫 严格屏蔽黑名单（群聊 / 服务号 / 指定联系人）", bl_card)
@@ -530,12 +521,12 @@ class WhitelistPage(QWidget):
         bl_lay.addWidget(self.listBl, 1)
 
         bl_ctrl = QHBoxLayout()
-        bl_ctrl.setSpacing(6)
+        bl_ctrl.setSpacing(8)
         self.entAddBl = LineEdit(bl_card)
         self.entAddBl.setPlaceholderText("输入屏蔽名称或前缀，回车添加...")
         self.entAddBl.setClearButtonEnabled(True)
-        self.btnAddBl = PushButton(FluentIcon.ADD, "添加", bl_card)
-        self.btnDelBl = PushButton(FluentIcon.DELETE, "删除", bl_card)
+        self.btnAddBl = PushButton("add", "添加", bl_card)
+        self.btnDelBl = PushButton("delete", "删除", bl_card)
         bl_ctrl.addWidget(self.entAddBl, 1)
         bl_ctrl.addWidget(self.btnAddBl)
         bl_ctrl.addWidget(self.btnDelBl)
@@ -554,7 +545,7 @@ class KnowledgeBasePage(QWidget):
         self.setObjectName("knowledgeBasePage")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 16, 24, 20)
+        root.setContentsMargins(24, 18, 24, 20)
         root.setSpacing(12)
 
         fmt_txt = (
@@ -563,22 +554,22 @@ class KnowledgeBasePage(QWidget):
             else "支持格式: .txt / .md / .docx / .csv（安装 pypdf 后支持 .pdf）"
         )
         header = QVBoxLayout()
-        header.setSpacing(2)
+        header.setSpacing(3)
         header.addWidget(SubtitleLabel("个人知识库 (Lightweight RAG)", self))
-        header.addWidget(
-            CaptionLabel(
-                f"≤3000字自动全量挂载，大文档本地 BM25 智能召回，上传后自动热生效  |  {fmt_txt}",
-                self,
-            )
+        kb_sub = CaptionLabel(
+            f"≤3000字自动全量挂载，大文档本地 BM25 智能召回，上传后自动热生效  |  {fmt_txt}",
+            self,
         )
+        kb_sub.setWordWrap(True)
+        header.addWidget(kb_sub)
         root.addLayout(header)
 
         # Status & Switch card
         top_card = CardWidget(self)
         top_lay = QHBoxLayout(top_card)
-        top_lay.setContentsMargins(16, 12, 16, 12)
+        top_lay.setContentsMargins(18, 12, 18, 12)
 
-        self.swKbEnabled = SwitchButton(top_card)
+        self.swKbEnabled = ToggleSwitch(top_card)
         self.swKbEnabled.setOffText("个人知识库已停用")
         self.swKbEnabled.setOnText("启用个人知识库辅助回复")
         self.lblKbStats = StrongBodyLabel("状态: 加载中...", top_card)
@@ -591,15 +582,15 @@ class KnowledgeBasePage(QWidget):
         # Toolbar card
         bar_card = CardWidget(self)
         bar_lay = QHBoxLayout(bar_card)
-        bar_lay.setContentsMargins(14, 10, 14, 10)
-        bar_lay.setSpacing(6)
+        bar_lay.setContentsMargins(16, 10, 16, 10)
+        bar_lay.setSpacing(8)
 
-        self.btnKbUpload = PrimaryPushButton(FluentIcon.ADD, "上传文件", bar_card)
-        self.btnKbNewNote = PushButton(FluentIcon.EDIT, "新建笔记", bar_card)
-        self.btnKbToggle = PushButton(FluentIcon.SYNC, "启用/停用", bar_card)
-        self.btnKbPreview = PushButton(FluentIcon.VIEW, "预览内容", bar_card)
-        self.btnKbDelete = PushButton(FluentIcon.DELETE, "删除选中", bar_card)
-        self.btnKbOpenDir = PushButton(FluentIcon.FOLDER, "打开目录", bar_card)
+        self.btnKbUpload = PrimaryPushButton("add", "上传文件", bar_card)
+        self.btnKbNewNote = PushButton("edit", "新建笔记", bar_card)
+        self.btnKbToggle = PushButton("sync", "启用/停用", bar_card)
+        self.btnKbPreview = PushButton("view", "预览内容", bar_card)
+        self.btnKbDelete = PushButton("delete", "删除选中", bar_card)
+        self.btnKbOpenDir = PushButton("folder", "打开目录", bar_card)
 
         bar_lay.addWidget(self.btnKbUpload)
         bar_lay.addWidget(self.btnKbNewNote)
@@ -613,7 +604,7 @@ class KnowledgeBasePage(QWidget):
         # Document Table card
         tbl_card = CardWidget(self)
         tbl_lay = QVBoxLayout(tbl_card)
-        tbl_lay.setContentsMargins(12, 12, 12, 12)
+        tbl_lay.setContentsMargins(14, 14, 14, 14)
 
         self.tblKb = TableWidget(tbl_card)
         self.tblKb.setColumnCount(6)
@@ -625,6 +616,7 @@ class KnowledgeBasePage(QWidget):
         self.tblKb.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tblKb.verticalHeader().setVisible(False)
         hdr = self.tblKb.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.Stretch)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -637,7 +629,7 @@ class KnowledgeBasePage(QWidget):
         # Bottom test & params card
         bot_card = CardWidget(self)
         bot_lay = QVBoxLayout(bot_card)
-        bot_lay.setContentsMargins(14, 12, 14, 12)
+        bot_lay.setContentsMargins(16, 12, 16, 14)
         bot_lay.setSpacing(8)
 
         ctrl_row = QHBoxLayout()
@@ -645,24 +637,27 @@ class KnowledgeBasePage(QWidget):
         ctrl_row.addWidget(BodyLabel("🔍 检索测试:", bot_card))
         self.entKbQuery = LineEdit(bot_card)
         self.entKbQuery.setPlaceholderText("输入测试问题，验证知识库能否命中...")
+        self.entKbQuery.setMinimumWidth(100)
         self.entKbQuery.setClearButtonEnabled(True)
-        self.btnKbSearch = PrimaryPushButton(FluentIcon.SEARCH, "测试命中", bot_card)
+        self.btnKbSearch = PrimaryPushButton("search", "测试命中", bot_card)
 
         ctrl_row.addWidget(self.entKbQuery, 1)
         ctrl_row.addWidget(self.btnKbSearch)
-        ctrl_row.addSpacing(8)
+        ctrl_row.addSpacing(6)
         ctrl_row.addWidget(BodyLabel("Top-K:", bot_card))
         self.spinKbTopK = SpinBox(bot_card)
         self.spinKbTopK.setRange(1, 8)
+        self.spinKbTopK.setFixedWidth(78)
         ctrl_row.addWidget(self.spinKbTopK)
 
         ctrl_row.addWidget(BodyLabel("上限(字):", bot_card))
         self.spinKbMaxChars = SpinBox(bot_card)
         self.spinKbMaxChars.setRange(500, 6000)
         self.spinKbMaxChars.setSingleStep(200)
+        self.spinKbMaxChars.setFixedWidth(98)
         ctrl_row.addWidget(self.spinKbMaxChars)
 
-        self.btnKbSaveParams = PushButton(FluentIcon.SAVE, "保存", bot_card)
+        self.btnKbSaveParams = PushButton("save", "保存", bot_card)
         ctrl_row.addWidget(self.btnKbSaveParams)
         bot_lay.addLayout(ctrl_row)
 
@@ -682,31 +677,30 @@ class SandboxPage(ScrollArea):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("sandboxPage")
-        self.setWidgetResizable(True)
 
         container = QWidget(self)
+        container.setObjectName("scrollContent")
         self.setWidget(container)
-        self.enableTransparentBackground()
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(24, 16, 24, 24)
+        root.setContentsMargins(24, 18, 24, 24)
         root.setSpacing(14)
 
         header = QVBoxLayout()
-        header.setSpacing(2)
+        header.setSpacing(3)
         header.addWidget(SubtitleLabel("AI 仿真测试沙盒", container))
-        header.addWidget(
-            CaptionLabel(
-                "模拟微信好友发送文字或图片，真实调用当前引擎、Prompt 与个人知识库验证回复效果",
-                container,
-            )
+        sb_sub = CaptionLabel(
+            "模拟微信好友发送文字或图片，真实调用当前引擎、Prompt 与个人知识库验证回复效果",
+            container,
         )
+        sb_sub.setWordWrap(True)
+        header.addWidget(sb_sub)
         root.addLayout(header)
 
         # Input card
         in_card = CardWidget(container)
         in_lay = QVBoxLayout(in_card)
-        in_lay.setContentsMargins(18, 16, 18, 16)
+        in_lay.setContentsMargins(18, 14, 18, 16)
         in_lay.setSpacing(12)
 
         row_msg = QHBoxLayout()
@@ -714,35 +708,35 @@ class SandboxPage(ScrollArea):
         row_msg.addWidget(BodyLabel("好友昵称:", in_card))
         self.entTestSender = LineEdit(in_card)
         self.entTestSender.setText("测试好友")
-        self.entTestSender.setFixedWidth(150)
+        self.entTestSender.setFixedWidth(130)
         self.entTestSender.setClearButtonEnabled(True)
 
         row_msg.addWidget(self.entTestSender)
         row_msg.addWidget(BodyLabel("发送内容:", in_card))
         self.entTestMsg = LineEdit(in_card)
         self.entTestMsg.setText("在干嘛呢？晚上一起吃个饭不？")
+        self.entTestMsg.setMinimumWidth(180)
         self.entTestMsg.setClearButtonEnabled(True)
         row_msg.addWidget(self.entTestMsg, 1)
 
-        self.ringLoading = IndeterminateProgressRing(in_card)
+        self.ringLoading = SpinnerWidget(in_card)
         self.ringLoading.setFixedSize(22, 22)
         self.ringLoading.setStrokeWidth(3)
         self.ringLoading.hide()
 
-        self.btnRunTest = PrimaryPushButton(
-            FluentIcon.PLAY, "触发 AI 拟真回复测试", in_card
-        )
+        self.btnRunTest = PrimaryPushButton("play", "触发 AI 拟真回复测试", in_card)
         row_msg.addWidget(self.ringLoading)
         row_msg.addWidget(self.btnRunTest)
         in_lay.addLayout(row_msg)
 
         row_img = QHBoxLayout()
         row_img.setSpacing(8)
-        self.btnPickImg = PushButton(FluentIcon.PHOTO, "附带测试图片 (可选)", in_card)
-        self.btnClearImg = PushButton(FluentIcon.CANCEL, "清除图片", in_card)
+        self.btnPickImg = PushButton("photo", "附带测试图片 (可选)", in_card)
+        self.btnClearImg = PushButton("cancel", "清除图片", in_card)
         self.lblTestImg = CaptionLabel(
             "未附带图片（选择本地图片可测试视觉模型看图回复）", in_card
         )
+        self.lblTestImg.setWordWrap(True)
         row_img.addWidget(self.btnPickImg)
         row_img.addWidget(self.btnClearImg)
         row_img.addWidget(self.lblTestImg, 1)
@@ -759,13 +753,15 @@ class SandboxPage(ScrollArea):
         # Output card
         out_card = CardWidget(container)
         out_lay = QVBoxLayout(out_card)
-        out_lay.setContentsMargins(18, 16, 18, 16)
+        out_lay.setContentsMargins(20, 16, 20, 18)
         out_lay.setSpacing(8)
         out_lay.addWidget(StrongBodyLabel("AI 回复输出（与微信聊天效果一致）", out_card))
 
         self.txtTestOut = PlainTextEdit(out_card)
         self.txtTestOut.setReadOnly(True)
         self.txtTestOut.setMinimumHeight(260)
-        self.txtTestOut.setPlaceholderText("点击上方「触发 AI 拟真回复测试」后，在此查看真实生成结果...")
+        self.txtTestOut.setPlaceholderText(
+            "点击上方「触发 AI 拟真回复测试」后，在此查看真实生成结果..."
+        )
         out_lay.addWidget(self.txtTestOut, 1)
         root.addWidget(out_card, 1)

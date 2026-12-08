@@ -7,12 +7,12 @@
 *100% 物理鼠标 0 移动 · 虚拟离屏隐形挂载 · 毫秒级视觉双轨感知 · 白名单硬核物理防火墙*
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.0.0-brightgreen?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v2.0.1-brightgreen?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square" alt="License">
+    <img src="https://img.shields.io/badge/License-AGPLv3-blue.svg?style=flat-square" alt="License">
   </a>
 </p>
 
@@ -38,8 +38,8 @@
   - 物理级阻断任何微信群聊、服务号、订阅号、陌生人私聊；
   - 配备发送前双重二次校验与重定向熔断机制，杜绝任何串发事故。
 
-- **🎨 现代 Fluent Design 控制中心（PySide6）**  
-  全面重构为基于 **PySide6 + QFluentWidgets (`MSFluentWindow`)** 的现代化桌面控制台，模块化拆分为控制台与实时监控、AI 引擎、人设词、白名单防火墙、个人知识库与仿真测试沙盒 6 大页面；支持浅色/深色主题一键切换、非阻塞 InfoBar 轻提示及流畅的窗口渲染保护。
+- **🎨 现代双色卡片控制中心（纯 PySide6 原创 UI）**  
+  全面重构为基于纯 **PySide6（LGPLv3）** 与原创 QSS/QPainter 组件库的现代化桌面控制台，模块化拆分为控制台与实时监控、AI 引擎、人设词、白名单防火墙、个人知识库与仿真测试沙盒 6 大页面；支持浅色/深色主题一键切换（联动 Win11 原生标题栏深浅色）、平滑页面/导航/开关动效、非阻塞浮层 Toast 轻提示，彻底脱离 `PySide6-Fluent-Widgets` 第三方依赖，独立自主采用 **GNU AGPL-3.0** 协议开源。
 
 - **🎭 千人千面个性化人设（Personas）**  
   内置 16 套全局人设预设与 16 套好友快捷人设模板，支持好友备注名「精确 → 去空格 → 忽略大小写 → 默认兜底」四级容错解析，并将命中好友的专属人设提升为最高优先级覆盖执行，无缝贴合主人本人日常口吻。
@@ -120,7 +120,7 @@ python wechat_ai_bot_dev.py
         "好友微信备注名A": "死党互损模式：说话幽默接地气、互怼开玩笑，绝不客套拘谨",
         "默认": "真人好友模式：语气随和、口语化、真诚得体"
     },
-    "check_interval_seconds": 0.5,
+    "check_interval_seconds": 0.8,
     "prompt_preset": "🌟 真人日常 · 随和自然 (默认)"
 }
 ```
@@ -132,8 +132,8 @@ python wechat_ai_bot_dev.py
 ```text
 WeChat-AI-AutoReply/
 ├── wechat_ai_bot_dev.py          # 后台常驻感知与调度核心 (OCR+Win32消息路由+离屏抓图)
-├── wechat_bot_gui_dev.py         # 现代化控制中心 GUI (PySide6 + Fluent Design + 实时日志 + 知识库 + 沙盒)
-├── ui/                           # Fluent Design 子页面与弹窗组件 (pages.py / dialogs.py)
+├── wechat_bot_gui_dev.py         # 现代化控制中心 GUI (纯 PySide6 原创现代卡片 UI + 实时日志 + 知识库 + 沙盒)
+├── ui/                           # 自研纯 PySide6 主题、图标、组件、页面与弹窗 (theme.py / icons.py / widgets.py / pages.py / dialogs.py)
 ├── knowledge_base.py             # 轻量级本地个人知识库引擎 (多格式解析 + 直通/BM25 双模式检索)
 ├── media_vision.py               # 多模态视觉裁图与微信语音安全「转文字」感知模块
 ├── kill_wechat_bot_dev.py        # 安全进程清理终结脚本 (精准定向关闭守护)
@@ -141,7 +141,7 @@ WeChat-AI-AutoReply/
 ├── .env.example                  # 环境变量配置模板
 ├── requirements.txt              # Python 依赖清单
 ├── .gitignore                    # 工业级排除规则 (严防私密配置、知识库与日志外泄)
-├── LICENSE                       # GNU GPL-3.0 开源许可证
+├── LICENSE                       # GNU AGPL-3.0 开源许可证
 └── README.md                     # 项目说明文档
 ```
 
@@ -157,4 +157,4 @@ WeChat-AI-AutoReply/
 
 ## 📄 开源许可证 (License)
 
-本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 许可协议开源。
+本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 许可协议开源。
