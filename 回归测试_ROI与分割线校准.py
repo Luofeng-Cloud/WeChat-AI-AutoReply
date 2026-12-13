@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import time
+from collections import OrderedDict
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -36,6 +37,7 @@ def extract_bot_symbols(names, extra_ns=None):
         "hashlib": hashlib,
         "np": np,
         "Image": Image,
+        "OrderedDict": OrderedDict,
         "log": lambda msg: None,
     }
     if extra_ns:
@@ -98,11 +100,15 @@ def build_synthetic_wechat_ui(W, H, sidebar_w, chat_start_x, header_h, input_h, 
 
 def run_all_tests():
     ns = extract_bot_symbols({
+        "_STATE_CACHE_MAX",
         "LAST_PROCESSED_SIGNATURE",
         "API_CONVERSATION_HISTORY",
         "LAST_CLICKED_CANDIDATE_TIME",
         "SEND_FAIL_RETRY",
+        "GEN_FAIL_RETRY",
         "VOICE_CONVERTED_CACHE",
+        "_LAST_GEN_ERROR_KIND",
+        "_LAST_NO_KEY_LOG_TS",
         "LAST_CHAT_HASH",
         "LAST_SIDEBAR_HASH",
         "LAST_HEADER_HASH",
@@ -113,6 +119,12 @@ def run_all_tests():
         "LAST_CHAT_OCR",
         "_LAST_CALIBRATED_LOG_KEY",
         "BUILTIN_IGNORED_KEYWORDS",
+        "_GROUP_KEYWORDS_RE",
+        "_GROUP_TAIL_NAME_RE",
+        "_HEADER_TYPING_SUFFIX_RE",
+        "_FALLBACK_VOICE_DURATION_RE",
+        "_SYSTEM_TIME_RE",
+        "_lru_set",
         "reset_scan_caches",
         "_find_vertical_divider",
         "_find_horizontal_divider",
@@ -121,12 +133,16 @@ def run_all_tests():
         "get_wechat_roi_boxes",
         "ocr_crop_roi",
         "normalize_for_match",
+        "_has_group_member_count",
         "is_group_chat_name",
         "is_name_matched_strict",
         "has_red_badge_by_text_anchor",
         "extract_active_chat_title",
         "parse_chat_bubbles_chromatic",
         "extract_pending_incoming_messages",
+        "cfg_float",
+        "_CFG_WARNED",
+        "record_conversation_turn",
         "scan_and_reply_wechat",
     })
 
@@ -180,12 +196,14 @@ def run_all_tests():
         seen_sizes.append(pil_roi.size)
         return ([([[50, 30], [180, 30], [180, 70], [50, 70]], "张三", 0.99)], None)
 
-    res_hdr = ocr_crop_roi(img2, rois2["header"], max_w=1000, engine=fake_ocr_native)
+    res_hdr = ocr_crop_roi(img2, rois2["header"], max_w=1400, engine=fake_ocr_native)
     assert seen_sizes[-1] == (hx2 - hx1, hy2 - hy1), f"header 应 100% 原分辨率识别: {seen_sizes[-1]}"
     assert abs(res_hdr[0][0][0][0] - (hx1 + 50)) < 0.01
     assert abs(res_hdr[0][0][0][1] - (hy1 + 30)) < 0.01
     title = extract_active_chat_title(res_hdr, lay2)
     assert title == "张三", f"回投后顶栏标题提取异常: {title!r}"
+    # 5a-2: 校验 header_box 右边界 >= 0.78 聊天区宽，绝不裁掉长群名末尾的 (人数)
+    assert hx2 >= lay2["chat_start_x"] + int(0.78 * (lay2["total_w_px"] - lay2["chat_start_x"])), f"header_box 过窄可能截断群人数: {rois2['header']}"
 
     # 5b: 超宽 ROI 限宽缩放回投
     cx1, cy1, cx2, cy2 = rois2["chat"]
@@ -247,6 +265,45 @@ def run_all_tests():
     ns["scan_and_reply_wechat"](10001)
     assert len(ocr_calls) == 8, f"窗口尺寸改变应触发 3 轨刷新，实际新增={len(ocr_calls) - 5}"
     print("[PASS] 6. 三轨像素哈希缓存（静态红点 0 OCR / 单侧增量 1 OCR / 改尺寸全失效）校验通过")
+
+    # 7. 命中白名单待回复主路径端到端回归（校验动态沉降 (H, W) 不再抛 NameError + 语音时长过滤 + 发送闭环）
+    sent_records = []
+    img_active = img1.copy()
+    rois1 = get_wechat_roi_boxes(lay1)
+    hdr_w1 = rois1["header"][2] - rois1["header"][0]
+
+    def mock_ocr_active(pil_roi):
+        rw, rh = pil_roi.size
+        if rw == hdr_w1 and rh == (rois1["header"][3] - rois1["header"][1]):
+            return ([([[40, 20], [110, 20], [110, 48], [40, 48]], "张三", 0.99)], None)
+        if rw == (rois1["sidebar"][2] - rois1["sidebar"][0]):
+            return ([([[50, 40], [120, 40], [120, 65], [50, 65]], "张三", 0.99)], None)
+        # 聊天区包含 1 条语音时长 "12\""（即便关语音转文字也必须过滤）+ 1 条真实文字气泡
+        return ([
+            ([[90, 220], [130, 220], [130, 244], [90, 244]], '12"', 0.96),
+            ([[90, 280], [260, 280], [260, 308], [90, 308]], "晚上去吃饭吗", 0.99),
+        ], None)
+
+    ns["math"] = __import__("math")
+    ns["ocr_engine"] = mock_ocr_active
+    ns["grab_wechat_window"] = lambda hwnd: (img_active, None, 1.0)
+    ns["load_config"] = lambda: {
+        "whitelist_mode": True,
+        "whitelist": ["张三"],
+        "blacklist": [],
+        "ignored_keywords": [],
+        "enable_image_vision": False,
+        "enable_voice_to_text": False,
+        "reply_delay_seconds": 0.0,
+    }
+    ns["generate_ai_reply"] = lambda sender, content, images=None: f"收到:{content}"
+    ns["send_reply_instant"] = lambda hwnd, rect, layout, target, reply: (sent_records.append((target, reply)) or True)
+    ns["LAST_PROCESSED_SIGNATURE"].clear()
+    ns["GEN_FAIL_RETRY"].clear()
+    ns["reset_scan_caches"](chat_only=False)
+    ns["scan_and_reply_wechat"](10001)
+    assert sent_records == [("张三", "收到:晚上去吃饭吗")], f"白名单主路径回复或语音时长过滤异常: {sent_records}"
+    print("[PASS] 7. 白名单待回复主路径（沉降尺寸校验 + 语音时长过滤 + 发送闭环）校验通过")
 
     print("\n✅ 全部 ROI 裁切与视觉分割线校准测试 PASS，零缺陷！")
 

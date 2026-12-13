@@ -2836,12 +2836,20 @@ class ConfirmDialog(ModernDialog):
         lbl_content.setWordWrap(True)
         self.viewLayout.addWidget(lbl_title)
 
-        # 超长内容（如批量导入报错明细）自动启用受限高度滚动区，避免把确认按钮顶出屏幕
+        # 超长内容（如批量导入报错明细）自动启用受限高度滚动区，左上对齐并预留右侧滚动条间距
         if len(content or "") > 260 or (content or "").count("\n") >= 8:
+            lbl_content.setAlignment(Qt.AlignTop | Qt.AlignLeft)
             scroll = ScrollArea(self)
             scroll.setMaximumHeight(360)
             scroll.setMinimumHeight(140)
-            scroll.setWidget(lbl_content)
+            holder = QWidget(scroll)
+            holder.setObjectName("scrollContent")
+            h_lay = QVBoxLayout(holder)
+            h_lay.setContentsMargins(0, 0, 12, 0)
+            h_lay.setSpacing(0)
+            h_lay.addWidget(lbl_content)
+            h_lay.addStretch(1)
+            scroll.setWidget(holder)
             self.viewLayout.addWidget(scroll)
         else:
             self.viewLayout.addWidget(lbl_content)

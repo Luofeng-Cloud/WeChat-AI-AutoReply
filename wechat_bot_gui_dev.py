@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -586,6 +587,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self.resize(1100, 740)
         self.setMinimumSize(940, 650)
 
+        self._config_load_error: str | None = None
         self.config_data = self.load_config()
         self.log_pos = 0
         self._log_gen = 0
@@ -633,6 +635,12 @@ class WeChatBotGUI(FramelessMainWindow):
         self.load_settings_to_ui()
         theme_manager.register_window(self)
         self.start_background_monitors()
+        if self._config_load_error:
+            err_msg = self._config_load_error
+            QTimer.singleShot(
+                200,
+                lambda msg=err_msg: self._alert_error("配置文件语法异常已自动备份", msg),
+            )
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.MouseButtonPress and isinstance(obj, QWidget):
@@ -673,7 +681,7 @@ class WeChatBotGUI(FramelessMainWindow):
         return ""
 
     def _init_pages(self):
-        pdf_ok = kb_engine.is_pdf_supported() if kb_engine is not None else True
+        pdf_ok = kb_engine.is_pdf_supported() if kb_engine is not None else False
         self.homePage = HomePage(self)
         for lbl in (self.homePage.lblWxStatus, self.homePage.lblBotStatus):
             lbl.setFont(build_ui_font(14, QFont.Weight.DemiBold))
@@ -754,7 +762,7 @@ class WeChatBotGUI(FramelessMainWindow):
 
         # Whitelist page
         self.whitelistPage.swWlMode.checkedChanged.connect(
-            lambda _checked: self.save_ui_to_config(show_msg=False)
+            self._on_whitelist_mode_toggled
         )
         self.whitelistPage.btnAddWl.clicked.connect(self.add_whitelist)
         self.whitelistPage.entAddWl.returnPressed.connect(self.add_whitelist)
@@ -765,7 +773,7 @@ class WeChatBotGUI(FramelessMainWindow):
 
         # Knowledge base page
         self.kbPage.swKbEnabled.checkedChanged.connect(
-            lambda _checked: self.save_ui_to_config(show_msg=False)
+            self._on_kb_enabled_toggled
         )
         self.kbPage.btnKbUpload.clicked.connect(self.kb_upload_files)
         self.kbPage.btnKbNewNote.clicked.connect(self.kb_new_note_dialog)
@@ -776,7 +784,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self.kbPage.btnKbSearch.clicked.connect(self.kb_run_search_test)
         self.kbPage.entKbQuery.returnPressed.connect(self.kb_run_search_test)
         self.kbPage.btnKbSaveParams.clicked.connect(
-            lambda: self.save_ui_to_config(show_msg=True)
+            lambda: self._save_kb_params(show_msg=True)
         )
         self.kbPage.tblKb.doubleClicked.connect(self.kb_toggle_selected)
 
@@ -1049,6 +1057,18 @@ class WeChatBotGUI(FramelessMainWindow):
                     default["knowledge_base"] = kb_merged
             except Exception as e:
                 print(f"Error loading config: {e}")
+                bak_note = ""
+                try:
+                    bak_name = f"wechat_config_dev.corrupt_{time.strftime('%Y%m%d_%H%M%S')}.bak"
+                    bak_path = os.path.join(os.path.dirname(os.path.abspath(CONFIG_FILE)), bak_name)
+                    shutil.copy2(CONFIG_FILE, bak_path)
+                    bak_note = f"\n\n原文件已自动备份至：\n{bak_path}"
+                except Exception:
+                    pass
+                self._config_load_error = (
+                    f"读取配置文件 wechat_config_dev.json 失败（可能是手动编辑导致 JSON 语法错误）：\n{e}"
+                    f"{bak_note}\n\n当前已临时加载默认配置，请核对并恢复您的 API Key 与好友白名单后再保存。"
+                )
         return default
 
     def save_config(self) -> bool:
@@ -1397,6 +1417,18 @@ class WeChatBotGUI(FramelessMainWindow):
     # ------------------------------------------------------------------
     # Whitelist / Blacklist handlers
     # ------------------------------------------------------------------
+    def _on_whitelist_mode_toggled(self, checked: bool):
+        old_val = bool(self.config_data.get("whitelist_mode", True))
+        new_val = bool(checked)
+        if old_val == new_val:
+            return
+        self.config_data["whitelist_mode"] = new_val
+        if not self.save_config():
+            self.config_data["whitelist_mode"] = old_val
+            self.whitelistPage.swWlMode.blockSignals(True)
+            self.whitelistPage.swWlMode.setChecked(old_val)
+            self.whitelistPage.swWlMode.blockSignals(False)
+
     def add_whitelist(self):
         val = self.whitelistPage.entAddWl.text().strip()
         if not val:
@@ -1464,6 +1496,53 @@ class WeChatBotGUI(FramelessMainWindow):
     # ------------------------------------------------------------------
     # Knowledge base handlers
     # ------------------------------------------------------------------
+    def _on_kb_enabled_toggled(self, checked: bool):
+        kb_c = self.config_data.get("knowledge_base")
+        if not isinstance(kb_c, dict):
+            kb_c = {
+                "enabled": True,
+                "direct_threshold": 3000,
+                "top_k": 3,
+                "max_context_chars": 1800,
+            }
+            self.config_data["knowledge_base"] = kb_c
+        old_val = bool(kb_c.get("enabled", True))
+        new_val = bool(checked)
+        if old_val == new_val:
+            return
+        kb_c["enabled"] = new_val
+        if not self.save_config():
+            kb_c["enabled"] = old_val
+            self.kbPage.swKbEnabled.blockSignals(True)
+            self.kbPage.swKbEnabled.setChecked(old_val)
+            self.kbPage.swKbEnabled.blockSignals(False)
+
+    def _save_kb_params(self, show_msg: bool = False) -> bool:
+        old_kb = (
+            dict(self.config_data.get("knowledge_base"))
+            if isinstance(self.config_data.get("knowledge_base"), dict)
+            else {}
+        )
+        new_kb = dict(old_kb)
+        new_kb.update({
+            "enabled": bool(self.kbPage.swKbEnabled.isChecked()),
+            "direct_threshold": _safe_int(
+                old_kb.get("direct_threshold", 3000), 3000, 0, 100000
+            ),
+            "top_k": _safe_int(self.kbPage.spinKbTopK.value(), 3, 1, 8),
+            "max_context_chars": _safe_int(
+                self.kbPage.spinKbMaxChars.value(), 1800, 500, 6000
+            ),
+        })
+        self.config_data["knowledge_base"] = new_kb
+        if self.save_config():
+            self.refresh_kb_list()
+            if show_msg:
+                self._toast_success("保存成功", "知识库检索参数已保存并热生效。")
+            return True
+        self.config_data["knowledge_base"] = old_kb
+        return False
+
     def _selected_kb_doc_id(self) -> str | None:
         row = self.kbPage.tblKb.currentRow()
         if row < 0:
@@ -1661,7 +1740,7 @@ class WeChatBotGUI(FramelessMainWindow):
         if not q:
             self._toast_warning("提示", "请输入测试问题！")
             return
-        self.save_ui_to_config(show_msg=False)
+        self._save_kb_params(show_msg=False)
         kb_cfg = self.config_data.get("knowledge_base") or {}
         try:
             res = kb_engine.retrieve_for_query(q, kb_cfg)
@@ -2381,7 +2460,11 @@ class WeChatBotGUI(FramelessMainWindow):
 
     def create_desktop_shortcut(self):
         try:
-            shortcut_name = "微信AI自动回复_PureQt.lnk"
+            shortcut_name = (
+                "微信AI自动回复.lnk"
+                if getattr(sys, "frozen", False)
+                else "微信AI自动回复_开发版.lnk"
+            )
             exe_path = ""
             if getattr(sys, "frozen", False):
                 exe_path = sys.executable
@@ -2426,7 +2509,7 @@ class WeChatBotGUI(FramelessMainWindow):
                 sc.Arguments = args
                 sc.WorkingDirectory = WORKSPACE_DIR
                 sc.IconLocation = icon
-                sc.Description = "微信AI自动回复 (PureQt)"
+                sc.Description = "微信 AI 自动回复 · 控制中心"
                 sc.Save()
                 created_via_com = True
             except Exception:
@@ -2442,7 +2525,7 @@ class WeChatBotGUI(FramelessMainWindow):
                     f"oShortcut.Arguments = {vbs_args}\n"
                     f'oShortcut.WorkingDirectory = "{WORKSPACE_DIR}"\n'
                     f'oShortcut.IconLocation = "{icon}"\n'
-                    'oShortcut.Description = "微信AI自动回复 (PureQt)"\n'
+                    'oShortcut.Description = "微信 AI 自动回复 · 控制中心"\n'
                     "oShortcut.Save\n"
                 )
                 tmp_vbs = os.path.join(tempfile.gettempdir(), "_tmp_sc.vbs")

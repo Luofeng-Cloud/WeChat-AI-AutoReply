@@ -7,7 +7,7 @@
 *100% 物理鼠标 0 移动 · 虚拟离屏隐形挂载 · 毫秒级视觉双轨感知 · 白名单硬核物理防火墙*
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.0.1-brightgreen?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v2.0.2-brightgreen?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">
@@ -100,7 +100,7 @@ python wechat_ai_bot_dev.py
 
 ---
 
-## ⚙️ 核心配置说明 (`wechat_config.json`)
+## ⚙️ 核心配置说明 (`wechat_config_dev.json`)
 
 ```json
 {
@@ -138,7 +138,6 @@ WeChat-AI-AutoReply/
 ├── media_vision.py               # 多模态视觉裁图与微信语音安全「转文字」感知模块
 ├── kill_wechat_bot_dev.py        # 安全进程清理终结脚本 (精准定向关闭守护)
 ├── wechat_config.example.json    # 工业级通用脱敏配置文件模板
-├── .env.example                  # 环境变量配置模板
 ├── requirements.txt              # Python 依赖清单
 ├── .gitignore                    # 工业级排除规则 (严防私密配置、知识库与日志外泄)
 ├── LICENSE                       # GNU AGPL-3.0 开源许可证

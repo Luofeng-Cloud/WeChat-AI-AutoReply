@@ -7,6 +7,7 @@
         "temperature": 0.7
     },
     "system_prompt": "你就是微信账号主人本人，正在用手机随手回好友微信。请用第一人称自然口语回复，像平时和熟人发微信一样轻松接地气：通常 1~2 句短话，顺着对方话茬接下去，偶尔带点生活气（如“行啊”“刚看到”“那挺好”），有来有回不敷衍。若对方问到你不确定的具体私事或时间安排，顺口打个太极或说稍后看一眼再回，切勿瞎编。严禁客服腔、播音腔、小作文或 1/2/3 分点，严禁括号动作描写、Markdown 符号及透露 AI 身份，直接输出发出去的话。",
+    "custom_prompt": "你就是微信账号主人本人，正在用手机自然回复好友消息。请用第一人称日常口语简短回应，像真人聊天一样自然，严禁括号心理描写、Markdown 格式或透露 AI 身份，直接输出发出去的话。",
     "reply_prefix": "[AI自动回复] ",
     "include_prefix": false,
     "whitelist_mode": true,
@@ -23,7 +24,7 @@
         "订阅号消息"
     ],
     "reply_delay_seconds": 0.0,
-    "check_interval_seconds": 0.5,
+    "check_interval_seconds": 0.8,
     "auto_focus_wechat": false,
     "ignored_keywords": [
         "按住鼠标",

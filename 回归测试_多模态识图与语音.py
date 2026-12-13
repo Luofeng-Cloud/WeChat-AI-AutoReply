@@ -115,7 +115,18 @@ def run_all_tests():
     plain_img = Image.new("RGB", (1000, 700), (245, 245, 245))
     voices = mv.detect_pending_voice_bubbles(voice_ocr, plain_img, layout, [{"is_incoming": False, "last_y": 200}])
     assert len(voices) == 1 and voices[0]["duration"] == 14, f"未转写语音检测异常: {voices}"
-    print(f"[PASS] 5. 语音时长识别与已转写去重校验通过 (精准检出 14\" 未转写语音)")
+
+    # 200% DPI 高分屏语音已转写间距缩放验证（间距 85px 在 scale=2.0 下应判为已转写跳过）
+    voice_ocr_hidpi = [
+        ([[410, 270], [450, 270], [450, 290], [410, 290]], '8"', 0.96),
+        ([[380, 355], [560, 355], [560, 378], [380, 378]], "高分屏已转写内容", 0.98),
+        ([[410, 480], [455, 480], [455, 500], [410, 500]], '16"', 0.95),
+    ]
+    voices_hidpi = mv.detect_pending_voice_bubbles(
+        voice_ocr_hidpi, plain_img, layout, [{"is_incoming": False, "last_y": 200}], scale=2.0
+    )
+    assert len(voices_hidpi) == 1 and voices_hidpi[0]["duration"] == 16, f"200% DPI 已转写语音过滤异常: {voices_hidpi}"
+    print(f"[PASS] 5. 语音时长识别与已转写去重（含 200% DPI 缩放）校验通过")
 
     print("\n✅ 全部多模态识图与语音自动化测试 PASS，零缺陷！")
 

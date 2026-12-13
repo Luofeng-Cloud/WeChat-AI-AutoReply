@@ -6,6 +6,7 @@ import math
 import re
 import hashlib
 import ctypes
+from collections import OrderedDict
 from ctypes import wintypes
 import numpy as np
 from PIL import Image, ImageGrab
@@ -146,7 +147,6 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_FILE = os.path.join(BASE_DIR, "wechat_config_dev.json")
-CONVO_MAP_FILE = os.path.join(BASE_DIR, "wechat_convo_map.json")
 PID_FILE = os.path.join(BASE_DIR, "wechat_bot_dev.pid")
 LOG_FILE = os.path.join(BASE_DIR, "wechat_bot_dev.log")
 
@@ -220,11 +220,15 @@ ocr_engine = init_ocr()
 # =============================================================================
 # 2. CONFIGURATION & STATE MANAGEMENT
 # =============================================================================
-LAST_PROCESSED_SIGNATURE = {}
-API_CONVERSATION_HISTORY = {}
-LAST_CLICKED_CANDIDATE_TIME = {}
+_STATE_CACHE_MAX = 200
+LAST_PROCESSED_SIGNATURE = OrderedDict()
+API_CONVERSATION_HISTORY = OrderedDict()
+LAST_CLICKED_CANDIDATE_TIME = OrderedDict()
 SEND_FAIL_RETRY = {}
+GEN_FAIL_RETRY = {}
 VOICE_CONVERTED_CACHE = {}
+_LAST_GEN_ERROR_KIND = None
+_LAST_NO_KEY_LOG_TS = 0.0
 LAST_CHAT_HASH = None
 LAST_SIDEBAR_HASH = None
 LAST_HEADER_HASH = None
@@ -234,6 +238,16 @@ LAST_HEADER_OCR = None
 LAST_SIDEBAR_OCR = None
 LAST_CHAT_OCR = None
 _LAST_CALIBRATED_LOG_KEY = None
+
+def _lru_set(od, key, val, max_size=_STATE_CACHE_MAX):
+    """有界 LRU 字典写入，防止长时挂机内存无限增长"""
+    if isinstance(od, OrderedDict):
+        od[key] = val
+        od.move_to_end(key)
+        while len(od) > max_size:
+            od.popitem(last=False)
+    else:
+        od[key] = val
 
 def reset_scan_caches(chat_only=False):
     """重置分轨像素哨兵与 ROI OCR 缓存，确保切窗或语音转写后下周期必触发新鲜识别"""
@@ -249,26 +263,48 @@ def reset_scan_caches(chat_only=False):
         LAST_HEADER_OCR = None
 
 _LAST_GOOD_CONFIG = None
+_LAST_CONFIG_SIG = None
+_LAST_CONFIG_API_KEY = ""
 
 def load_config():
-    global _LAST_GOOD_CONFIG
+    global _LAST_GOOD_CONFIG, _LAST_CONFIG_SIG, _LAST_CONFIG_API_KEY
     if os.path.exists(CONFIG_FILE):
+        try:
+            st = os.stat(CONFIG_FILE)
+            cur_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cur_sig = None
+
+        if cur_sig is not None and cur_sig == _LAST_CONFIG_SIG and _LAST_GOOD_CONFIG is not None:
+            return _LAST_GOOD_CONFIG
+
         for attempt in range(3):
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
+                    oa = loaded.get("openai_api") if isinstance(loaded.get("openai_api"), dict) else {}
+                    new_key = str(oa.get("api_key") or loaded.get("api_key") or "").strip()
+                    # 用户热补填或更换 API Key 时立即清除生成失败冷却，恢复未回消息响应
+                    if new_key and new_key != _LAST_CONFIG_API_KEY:
+                        GEN_FAIL_RETRY.clear()
+                    _LAST_CONFIG_API_KEY = new_key
                     _LAST_GOOD_CONFIG = loaded
+                    try:
+                        st_after = os.stat(CONFIG_FILE)
+                        _LAST_CONFIG_SIG = (st_after.st_mtime_ns, st_after.st_size)
+                    except OSError:
+                        _LAST_CONFIG_SIG = cur_sig
                     return loaded
                 break
             except Exception:
                 if attempt < 2:
                     time.sleep(0.03 * (attempt + 1))
         if _LAST_GOOD_CONFIG is not None:
-            return dict(_LAST_GOOD_CONFIG)
+            return _LAST_GOOD_CONFIG
     return {
         "whitelist_mode": True,
-        "whitelist": ["好友A", "好友B"],
+        "whitelist": ["好友备注A", "好友备注B"],
         "blacklist": ["文件传输助手", "微信团队", "订阅号", "公众号", "服务号"],
         "ai_engine": "openai_api",
         "openai_api": {
@@ -283,15 +319,6 @@ def load_config():
         "ignored_keywords": ["按住鼠标", "语音输入文字", "按住说话", "按Enter发送", "发送(S)"],
         "friend_personas": {}
     }
-
-def load_convo_map():
-    if os.path.exists(CONVO_MAP_FILE):
-        try:
-            with open(CONVO_MAP_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
 
 _CFG_WARNED = set()
 
@@ -570,7 +597,7 @@ def get_wechat_roi_boxes(layout):
     header_box = (
         max(0, chat_start_x - 30),
         0,
-        min(W, chat_start_x + int(0.55 * (W - chat_start_x))),
+        min(W, chat_start_x + int(0.80 * (W - chat_start_x))),
         min(H, header_h + 15),
     )
     sidebar_box = (
@@ -881,10 +908,6 @@ def post_click_client_point(hwnd, client_x, client_y):
     except Exception:
         pass
 
-def click_screen_point(x, y):
-    """开发版兼容保留函数"""
-    pass
-
 # =============================================================================
 # 4. HIGH-PERFORMANCE ROBUST NAME MATCHING & RED BADGE FILTER
 # =============================================================================
@@ -897,27 +920,37 @@ def normalize_for_match(text):
     t_clean = re.sub(r'[\^_\~\-\.\,\'\"\`\*\#\@\!\:\;\|\/\\]', '', t)
     return t_clean
 
-def is_group_chat_name(text):
+_GROUP_KEYWORDS_RE = re.compile(r'群聊|交流群|互助群|通知群|工作群|家族群|同乡群|部门群')
+_GROUP_TAIL_NAME_RE = re.compile(r'^.{0,6}(?:交流群|互助群|通知群|工作群|家族群|同乡群|部门群|群聊)$')
+_HEADER_TYPING_SUFFIX_RE = re.compile(r'(?:\s*[·•]\s*输入中[.…]*|\s+(?:对方)?正在输入[.…]*)$')
+_FALLBACK_VOICE_DURATION_RE = re.compile(r'^\s*(\d{1,2})\s*["”\'’″′]{1,2}\s*$')
+
+def _has_group_member_count(text):
     if not text:
         return False
     t = str(text).strip()
-    # 1. 明确包含群聊关键词
-    if re.search(r'群聊|交流群|互助群|通知群|工作群|家族群|同乡群|部门群', t):
-        return True
-    # 2. 名字末尾紧贴括号人数: 如 '吃喝玩乐(25)' 或 '吃喝玩乐（25）' 或多词群名 '产品 研发(25)' / 'My Team (15)'
     if re.search(r'[\(（]\s*\d+\s*[\)）]\s*$', t):
         return True
     name_seg = re.split(r'\s+', t, maxsplit=1)[0]
     if re.search(r'[\(（]\s*\d+\s*[\)）]$', name_seg):
         return True
-    # 3. 名字与括号人数带空格: 如 '吃喝玩乐 (25)'、'吃喝玩乐 (25) 好的'、'产品 研发 (25)'
     parts = re.split(r'\s+', t)
     for idx in range(1, len(parts)):
         if re.match(r'^[\(（]\s*\d+\s*[\)）]$', parts[idx]):
             return True
     return False
 
-def is_name_matched_strict(contact_name, whitelist):
+def is_group_chat_name(text):
+    if not text:
+        return False
+    t = str(text).strip()
+    # 1. 明确包含群聊关键词
+    if _GROUP_KEYWORDS_RE.search(t):
+        return True
+    # 2. 群人数括号标识: 如 '吃喝玩乐(25)' / '吃喝玩乐 (25) 好的' / '产品 研发 (25)'
+    return _has_group_member_count(t)
+
+def is_name_matched_strict(contact_name, whitelist, is_header=False):
     if not contact_name or not str(contact_name).strip():
         return False, ""
 
@@ -940,19 +973,53 @@ def is_name_matched_strict(contact_name, whitelist):
         return re.compile(r'^\s*' + r'\s*'.join(tokens), re.IGNORECASE)
 
     c_raw = str(contact_name).strip()
-    # 红点数字可能被 OCR 并入行首 (如 "3张三")，生成剥离变体一并参与匹配
+
+    if is_header:
+        # 右栏顶栏模式：顶栏仅含纯联系人/群聊标题（不含消息预览），绝不做空格后缀前缀放行
+        if is_group_chat_name(c_raw):
+            return False, ""
+        c_title = _HEADER_TYPING_SUFFIX_RE.sub('', c_raw).strip()
+        if not c_title:
+            return False, ""
+        has_ellipsis = bool(re.search(r'(?:\.{2,}|…+)$', c_title))
+        c_stem = re.sub(r'(?:\.{2,}|…+)$', '', c_title).strip() if has_ellipsis else c_title
+        norm_title = normalize_for_match(c_title)
+        norm_stem = normalize_for_match(c_stem)
+        if not norm_title:
+            return False, ""
+
+        for t in whitelist:
+            if not isinstance(t, str):
+                continue
+            t_clean = t.strip()
+            if not t_clean:
+                continue
+            norm_w = normalize_for_match(t_clean)
+            if not norm_w:
+                continue
+            if norm_title == norm_w:
+                return True, t_clean
+            # 仅当顶栏实际出现省略号截断（如超长备注 "... / …"）时允许长名前缀匹配
+            if has_ellipsis and len(norm_stem) >= 3 and norm_w.startswith(norm_stem) and len(norm_w) > len(norm_stem):
+                return True, t_clean
+        return False, ""
+
+    # 左栏会话项模式：可能带行首红点计数 (如 "3张三")、消息预览或窄栏省略号
     raw_variants = [c_raw]
     stripped = re.sub(r'^\d{1,2}(?=[^\d])', '', c_raw).strip()
     if stripped and stripped != c_raw:
         raw_variants.append(stripped)
 
     for r in raw_variants:
-        # 群聊防火墙：精准检测群人数标识 (如 "(25)"、" (25)"、"产品 研发 (25)") 与群关键词
-        if is_group_chat_name(r):
+        # 群人数括号标识始终硬拦截，无论是否命中白名单前缀
+        if _has_group_member_count(r):
             return False, ""
 
     for r in raw_variants:
+        has_ellipsis = bool(re.search(r'(?:\.{2,}|…+)$', r))
+        r_stem = re.sub(r'(?:\.{2,}|…+)$', '', r).strip() if has_ellipsis else r
         norm_ocr = normalize_for_match(r)
+        norm_stem = normalize_for_match(r_stem)
         if not norm_ocr:
             continue
 
@@ -960,7 +1027,7 @@ def is_name_matched_strict(contact_name, whitelist):
             if not isinstance(t, str):
                 continue
             t_clean = t.strip()
-            if not t_clean:
+            if not t_clean or is_group_chat_name(t_clean):
                 continue
 
             norm_w = normalize_for_match(t_clean)
@@ -972,9 +1039,7 @@ def is_name_matched_strict(contact_name, whitelist):
             # 单字好友仅允许精确全等，不做前缀或截断容错以防串发
             if len(norm_w) < 2 or len(norm_ocr) < 2:
                 continue
-            # 2. 前缀精准匹配（例如会话行 "张三 好的收到" / "张三 [图片]" 必须以好友名字开头）
-            #    越配防护：原文中名字后紧跟字母/数字/汉字或连接符号(_/-/.，如 "feng_wang"/"feng-2")
-            #    时一律拒绝防串发；若严格匹配失败则用归一化边界正则定位，仍无法定位则安全拒绝
+            # 2. 左栏前缀精准匹配（例如 "张三 好的收到" / "张三 [图片]" / "张三 明天群聊里说"）
             if norm_ocr.startswith(norm_w):
                 m = re.match(re.escape(t_clean), r, re.IGNORECASE)
                 if not m:
@@ -985,10 +1050,19 @@ def is_name_matched_strict(contact_name, whitelist):
                 tail = r[m.end():]
                 if tail and re.match(r'[0-9A-Za-z\u4e00-\u9fff_\-\.]', tail[0]):
                     continue
+                # 若尾部紧跟的是独立短群名（如 "张三 工作群"），拒绝防误点进群；
+                # 若是私聊消息预览中自然提及（如 "张三 明天群聊里说"），正常放行不误伤
+                tail_s = tail.strip()
+                if tail_s and _GROUP_TAIL_NAME_RE.match(tail_s):
+                    continue
                 return True, t_clean
-            # 3. 长名字极小截断容错（仅当 OCR 读出 >=4 字符且仅少尾部 1 字符时允许，杜绝 "张三丰" 误匹配 "张三"）
-            if len(norm_ocr) >= 4 and norm_w.startswith(norm_ocr) and len(norm_w) <= len(norm_ocr) + 1:
-                return True, t_clean
+            # 3. 窄栏长名截断容错：有省略号需 >=3 字，无省略号仅允许 >=6 字长名少 1 字（杜绝 4 字短名误配 5 字白名单）
+            if has_ellipsis and len(norm_stem) >= 3 and norm_w.startswith(norm_stem) and len(norm_w) > len(norm_stem):
+                if not is_group_chat_name(r):
+                    return True, t_clean
+            if (not has_ellipsis) and len(norm_ocr) >= 6 and norm_w.startswith(norm_ocr) and len(norm_w) <= len(norm_ocr) + 1:
+                if not is_group_chat_name(r):
+                    return True, t_clean
 
     return False, ""
 
@@ -1066,7 +1140,7 @@ _SYSTEM_TIME_RE = re.compile(
     r')$'
 )
 
-def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, skip_voice_duration=False):
+def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, skip_voice_duration=True):
     arr = np.array(img_rgb)
     W, H = img_rgb.size
     chat_start_x = layout["chat_start_x"]
@@ -1106,8 +1180,12 @@ def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, sk
                 continue
             if "拍了拍" in c_clean:
                 continue
-            if skip_voice_duration and mv_engine is not None and mv_engine.is_voice_duration_text(c_clean)[0]:
-                continue
+            if skip_voice_duration:
+                if mv_engine is not None and mv_engine.is_voice_duration_text(c_clean)[0]:
+                    continue
+                m_vd = _FALLBACK_VOICE_DURATION_RE.match(c_clean)
+                if m_vd and 1 <= int(m_vd.group(1)) <= 60:
+                    continue
                 
             # 采样气泡底色 (外扩采样)
             min_x = max(0, int(min(pt[0] for pt in b) - 15))
@@ -1223,6 +1301,8 @@ def resolve_friend_persona(cfg, sender):
     return "", None, False
 
 def generate_ai_reply(sender, message_content, images=None):
+    global _LAST_GEN_ERROR_KIND, _LAST_NO_KEY_LOG_TS
+    _LAST_GEN_ERROR_KIND = None
     cfg = load_config()
     now_time = time.strftime("%H:%M")
 
@@ -1300,7 +1380,11 @@ def generate_ai_reply(sender, message_content, images=None):
     temperature = cfg_float(oa, "temperature", 0.7)
     
     if not key or not url:
-        log("⚠️ [未配置 API Key] 未检测到 API Key，跳过自动回复。请先在控制中心【AI 引擎设置】中配置有效 Key！")
+        _LAST_GEN_ERROR_KIND = "no_key"
+        now_k = time.time()
+        if (now_k - _LAST_NO_KEY_LOG_TS) >= 30.0:
+            _LAST_NO_KEY_LOG_TS = now_k
+            log("⚠️ [未配置 API Key] 未检测到 API Key，暂缓自动回复。请先在控制中心【AI 引擎设置】中配置有效 Key（保存后将自动恢复）！")
         return ""
         
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
@@ -1343,7 +1427,8 @@ def generate_ai_reply(sender, message_content, images=None):
             log(f"⚠️ [API HTTP {res.status_code}] {res.text[:100]}")
     except Exception as e:
         log(f"⚠️ [API 请求异常] {e}")
-        
+
+    _LAST_GEN_ERROR_KIND = "api_error"
     return ""
 
 def record_conversation_turn(sender, message_content, images, assistant_reply):
@@ -1358,7 +1443,7 @@ def record_conversation_turn(sender, message_content, images, assistant_reply):
     history = list(API_CONVERSATION_HISTORY.get(sender, []))
     history.append({"role": "user", "content": user_summary})
     history.append({"role": "assistant", "content": cleaned})
-    API_CONVERSATION_HISTORY[sender] = history[-10:]
+    _lru_set(API_CONVERSATION_HISTORY, sender, history[-10:])
 
 def count_green_bubble_metrics(img, layout):
     """
@@ -1505,10 +1590,10 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
     cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
     cur_rois = get_wechat_roi_boxes(cur_layout)
     
-    # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（面积 <4%，免整窗扫描）
-    res_hdr_now = ocr_crop_roi(img_now, cur_rois["header"], max_w=1000)
+    # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（免整窗扫描，兼容 200% DPI）
+    res_hdr_now = ocr_crop_roi(img_now, cur_rois["header"], max_w=1400)
     cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
-    is_right_target = is_name_matched_strict(cur_title, [target])[0] if cur_title else False
+    is_right_target = is_name_matched_strict(cur_title, [target], is_header=True)[0] if cur_title else False
     
     # 阶段 2（仅当顶栏不是目标好友时，按需补跑左侧会话列表 ROI 重定向纠偏）
     if not is_right_target:
@@ -1537,9 +1622,9 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
             chk_W, chk_H = img_chk.size
             chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
             chk_rois = get_wechat_roi_boxes(chk_layout)
-            res_hdr = ocr_crop_roi(img_chk, chk_rois["header"], max_w=1000)
+            res_hdr = ocr_crop_roi(img_chk, chk_rois["header"], max_w=1400)
             chk_title = extract_active_chat_title(res_hdr, chk_layout)
-            if not (chk_title and is_name_matched_strict(chk_title, [target])[0]):
+            if not (chk_title and is_name_matched_strict(chk_title, [target], is_header=True)[0]):
                 log(f"🚫 [安全熔断] 纠偏后顶栏仍为【{chk_title or '非目标'}】，点击未生效，放弃本次发送防串发！")
                 return False
             cur_W, cur_H, cur_layout = chk_W, chk_H, chk_layout
@@ -1687,7 +1772,7 @@ def scan_and_reply_wechat(hwnd):
     curr_sidebar_hash = hashlib.md5(sidebar_patch.tobytes()).hexdigest()
     now_ts = time.time()
 
-    # 定期淘汰超过 90 秒的过期重试记录，避免 SEND_FAIL_RETRY 残留导致像素哨兵快路径永久失效
+    # 定期淘汰超过 90 秒的过期重试记录，避免重试字典残留导致像素哨兵快路径永久失效
     if SEND_FAIL_RETRY:
         expired_retries = [
             k for k, v in SEND_FAIL_RETRY.items()
@@ -1695,6 +1780,16 @@ def scan_and_reply_wechat(hwnd):
         ]
         for ek in expired_retries:
             SEND_FAIL_RETRY.pop(ek, None)
+    if GEN_FAIL_RETRY:
+        expired_gen = [
+            k for k, v in GEN_FAIL_RETRY.items()
+            if (now_ts - (v[2] if isinstance(v, tuple) and len(v) >= 3 else 0.0)) > 180.0
+        ]
+        for ek in expired_gen:
+            GEN_FAIL_RETRY.pop(ek, None)
+    has_due_gen_retry = any(
+        (now_ts >= v[1]) for v in GEN_FAIL_RETRY.values() if isinstance(v, tuple) and len(v) >= 2
+    )
     
     layout_key = (
         W, H,
@@ -1707,7 +1802,7 @@ def scan_and_reply_wechat(hwnd):
     chat_changed = layout_changed or (curr_chat_hash != LAST_CHAT_HASH) or (LAST_CHAT_OCR is None)
     
     # 若三轨画面均无像素变动、无红点、无待重试任务且距离上次扫描 < 1.0 秒：直接 20ms 极速放行！
-    if (not header_changed) and (not sidebar_changed) and (not chat_changed) and not has_red_pixels and not SEND_FAIL_RETRY and (now_ts - LAST_FULL_SCAN_TIME) < 1.0:
+    if (not header_changed) and (not sidebar_changed) and (not chat_changed) and not has_red_pixels and not SEND_FAIL_RETRY and not has_due_gen_retry and (now_ts - LAST_FULL_SCAN_TIME) < 1.0:
         return
         
     LAST_LAYOUT_KEY = layout_key
@@ -1718,7 +1813,7 @@ def scan_and_reply_wechat(hwnd):
     
     # 按需分轨局部 ROI 精准裁剪 OCR（未变动区域 0ms 直接复用缓存，非白名单静态红点不再空转整窗 OCR）
     if header_changed:
-        LAST_HEADER_OCR = ocr_crop_roi(img_wechat, rois["header"], max_w=1000)
+        LAST_HEADER_OCR = ocr_crop_roi(img_wechat, rois["header"], max_w=1400)
     if sidebar_changed:
         LAST_SIDEBAR_OCR = ocr_crop_roi(img_wechat, rois["sidebar"], max_w=800)
     if chat_changed:
@@ -1816,14 +1911,14 @@ def scan_and_reply_wechat(hwnd):
 
     if not right_hard_blocked:
         if whitelist_mode:
-            # 白名单模式：必须精准命中白名单中的指定好友
+            # 白名单模式：右栏顶栏采用严格全等匹配防复合名/短名串发，仅右栏无标题时才回落左栏绿条
             if active_right_title:
-                matched_right, right_target = is_name_matched_strict(active_right_title, whitelist)
+                matched_right, right_target = is_name_matched_strict(active_right_title, whitelist, is_header=True)
                 if matched_right:
                     current_active_target = right_target
                     
-            if not current_active_target and active_green_text:
-                matched_left, left_target = is_name_matched_strict(active_green_text, whitelist)
+            if not current_active_target and not active_right_title and active_green_text:
+                matched_left, left_target = is_name_matched_strict(active_green_text, whitelist, is_header=False)
                 if matched_left:
                     current_active_target = left_target
         else:
@@ -1840,7 +1935,7 @@ def scan_and_reply_wechat(hwnd):
 
         chat_bubbles = parse_chat_bubbles_chromatic(
             res_chat, img_wechat, layout, ignored_keywords,
-            skip_voice_duration=enable_voice_to_text
+            skip_voice_duration=True
         )
 
         # 🎙️ 步骤 A: 语音自动转文字（仅当开启且存在未转写的左侧语音气泡时安全触发）
@@ -1852,13 +1947,13 @@ def scan_and_reply_wechat(hwnd):
                 for ek in expired_keys:
                     VOICE_CONVERTED_CACHE.pop(ek, None)
 
-                pending_voices = mv_engine.detect_pending_voice_bubbles(res_chat, img_wechat, layout, chat_bubbles)
+                pending_voices = mv_engine.detect_pending_voice_bubbles(res_chat, img_wechat, layout, chat_bubbles, scale=scale)
                 for vc in pending_voices:
                     v_key = (current_active_target, int(vc["cy"] // 25), vc["duration"])
                     if v_key in VOICE_CONVERTED_CACHE:
                         continue
                     VOICE_CONVERTED_CACHE[v_key] = now_v
-                    ok_v = mv_engine.trigger_voice_to_text_safe(hwnd, vc, ocr_engine, grab_wechat_window, log)
+                    ok_v = mv_engine.trigger_voice_to_text_safe(hwnd, vc, ocr_engine, grab_wechat_window, log, scale=scale)
                     if ok_v:
                         reset_scan_caches(chat_only=True)
                         return
@@ -1895,7 +1990,10 @@ def scan_and_reply_wechat(hwnd):
 
             current_sig = _make_sig(pending_bubbles, combined_text, pending_images, len(chat_bubbles))
             if LAST_PROCESSED_SIGNATURE.get(current_active_target) != current_sig:
-                
+                gen_entry = GEN_FAIL_RETRY.get(current_sig)
+                if isinstance(gen_entry, tuple) and len(gen_entry) >= 2 and time.time() < gen_entry[1]:
+                    return
+
                 # 🌟 极速动态像素沉降判定 (Dynamic Pixel Settling):
                 # 短暂等待 0.35 秒 (人类打字发句最小停顿)，若右侧气泡像素无变动，立即判定发送完毕直接交由 AI！
                 # 若检测到右侧像素哈希发生改变（连发新气泡、主人手动回复或用户切窗），重新校验并增量聚合！
@@ -1903,7 +2001,7 @@ def scan_and_reply_wechat(hwnd):
                 img_latest, _, _ = grab_wechat_window(hwnd)
                 if img_latest:
                     latest_arr = np.array(img_latest)
-                    if latest_arr.shape[:2] != (H_img, W_img):
+                    if latest_arr.shape[:2] != (H, W):
                         # 沉降期间窗口尺寸变动，本轮安全跳过由下轮按新尺寸重扫
                         reset_scan_caches(chat_only=False)
                         return
@@ -1917,10 +2015,10 @@ def scan_and_reply_wechat(hwnd):
                             layout_lat = compute_wechat_layout(st_W, st_H, img_settled)
                             rois_lat = get_wechat_roi_boxes(layout_lat)
                             # 沉降后复核顶栏标题，防止沉降期间切窗串话
-                            res_hdr_lat = ocr_crop_roi(img_settled, rois_lat["header"], max_w=1000)
+                            res_hdr_lat = ocr_crop_roi(img_settled, rois_lat["header"], max_w=1400)
                             settled_title = extract_active_chat_title(res_hdr_lat, layout_lat)
                             if settled_title:
-                                if is_group_chat_name(settled_title) or not is_name_matched_strict(settled_title, [current_active_target])[0]:
+                                if is_group_chat_name(settled_title) or not is_name_matched_strict(settled_title, [current_active_target], is_header=True)[0]:
                                     log(f"🛑 [沉降期切窗熔断] 检测到窗口已切换至【{settled_title}】，取消原【{current_active_target}】回复。")
                                     reset_scan_caches(chat_only=False)
                                     return
@@ -1928,7 +2026,7 @@ def scan_and_reply_wechat(hwnd):
                             res_lat = ocr_crop_roi(img_settled, rois_lat["chat"], max_w=None)
                             chat_bubbles_lat = parse_chat_bubbles_chromatic(
                                 res_lat, img_settled, layout_lat, ignored_keywords,
-                                skip_voice_duration=enable_voice_to_text
+                                skip_voice_duration=True
                             )
                             pending_lat, combined_lat = extract_pending_incoming_messages(chat_bubbles_lat) if chat_bubbles_lat else ([], "")
                             imgs_lat = []
@@ -1953,6 +2051,9 @@ def scan_and_reply_wechat(hwnd):
                             current_sig = _make_sig(pending_bubbles, combined_text, pending_images, len(chat_bubbles_lat))
                             if LAST_PROCESSED_SIGNATURE.get(current_active_target) == current_sig:
                                 return
+                            gen_entry_lat = GEN_FAIL_RETRY.get(current_sig)
+                            if isinstance(gen_entry_lat, tuple) and len(gen_entry_lat) >= 2 and time.time() < gen_entry_lat[1]:
+                                return
                         
                 if pending_images and combined_text:
                     log(f"\n📩 [当前会话锁定·图文聚合] 收到好友【{current_active_target}】消息({len(pending_bubbles)}条文字 + {len(pending_images)}张图片): \"{combined_text}\"")
@@ -1962,6 +2063,7 @@ def scan_and_reply_wechat(hwnd):
                     log(f"\n📩 [当前会话锁定·连发聚合] 收到当前好友【{current_active_target}】新消息({len(pending_bubbles)}条): \"{combined_text}\"")
                 ai_reply = generate_ai_reply(current_active_target, combined_text, images=pending_images)
                 if ai_reply:
+                    GEN_FAIL_RETRY.pop(current_sig, None)
                     prefix = cfg.get("reply_prefix", "") if cfg.get("include_prefix", False) else ""
                     final_reply = f"{prefix}{ai_reply}"
                     
@@ -1974,7 +2076,7 @@ def scan_and_reply_wechat(hwnd):
                     success = send_reply_instant(hwnd, rect, layout, current_active_target, final_reply)
                     if success:
                         record_conversation_turn(current_active_target, combined_text, pending_images, ai_reply)
-                        LAST_PROCESSED_SIGNATURE[current_active_target] = current_sig
+                        _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
                         SEND_FAIL_RETRY.pop(current_sig, None)
                     else:
                         prev_entry = SEND_FAIL_RETRY.get(current_sig)
@@ -1983,15 +2085,28 @@ def scan_and_reply_wechat(hwnd):
                         SEND_FAIL_RETRY[current_sig] = (fail_count, time.time())
                         if fail_count >= 2:
                             # 连续 2 次发送脱靶（如微信窗口遮挡或最小化），锁定签名放弃以防重试风暴无限消耗 API 额度
-                            LAST_PROCESSED_SIGNATURE[current_active_target] = current_sig
+                            _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
                             SEND_FAIL_RETRY.pop(current_sig, None)
                             log(f"🚫 [重试超限熔断] 好友【{current_active_target}】消息连续 2 次发送脱靶，已放弃该条回复以防死循环。")
                         else:
                             log(f"⚠️ [发送脱靶记录] 好友【{current_active_target}】第 {fail_count} 次发送未成，将在下个心跳周期进行 1 次补偿重试。")
                 else:
-                    # 生成回复为空（如未填 Key 或 API 异常），记录告警并登记签名防空转
-                    log(f"⚠️ [AI生成跳过] 好友【{current_active_target}】消息未获得有效AI回复 (API超时/网络抖动或未配Key)，登记签名防空转。")
-                    LAST_PROCESSED_SIGNATURE[current_active_target] = current_sig
+                    now_fail = time.time()
+                    if _LAST_GEN_ERROR_KIND == "no_key":
+                        # 未配置 API Key 时不永久锁死签名，冷却 10 秒等待用户热补填 Key 后自动恢复
+                        GEN_FAIL_RETRY[current_sig] = (0, now_fail + 10.0, now_fail)
+                    else:
+                        prev_g = GEN_FAIL_RETRY.get(current_sig)
+                        prev_cnt = prev_g[0] if isinstance(prev_g, tuple) else 0
+                        fail_cnt = prev_cnt + 1
+                        if fail_cnt >= 3:
+                            _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
+                            GEN_FAIL_RETRY.pop(current_sig, None)
+                            log(f"🚫 [AI生成超限熔断] 好友【{current_active_target}】消息连续 3 次请求模型失败，已登记签名防空转。")
+                        else:
+                            backoff = 5.0 if fail_cnt == 1 else 15.0
+                            GEN_FAIL_RETRY[current_sig] = (fail_cnt, now_fail + backoff, now_fail)
+                            log(f"⚠️ [AI生成重试排队] 好友【{current_active_target}】第 {fail_cnt}/3 次获取回复失败，将在 {int(backoff)} 秒后自动重试。")
 
                 # 本次已处理新消息，返回结束本轮调度
                 return
@@ -2005,7 +2120,7 @@ def scan_and_reply_wechat(hwnd):
         for cand_y, cand_target in red_badge_candidates:
             if current_active_target and cand_target == current_active_target:
                 continue
-            if active_right_title and is_name_matched_strict(active_right_title, [cand_target])[0]:
+            if active_right_title and is_name_matched_strict(active_right_title, [cand_target], is_header=True)[0]:
                 continue
             # 防空转冷却：若 3 秒内刚点击过该联系人且未产生新回复，跳过防死循环
             if cand_target in LAST_CLICKED_CANDIDATE_TIME and (now_ts - LAST_CLICKED_CANDIDATE_TIME[cand_target]) < 3.0:
@@ -2014,7 +2129,7 @@ def scan_and_reply_wechat(hwnd):
             
         if valid_candidates:
             cand_y, cand_target = valid_candidates[0]
-            LAST_CLICKED_CANDIDATE_TIME[cand_target] = now_ts
+            _lru_set(LAST_CLICKED_CANDIDATE_TIME, cand_target, now_ts)
             log(f"\n🔔 [当前已回完·极速切入] 发现白名单好友【{cand_target}】未读红点，正在锁定切入...")
             # 纯后台消息点击切换会话，不激活微信、不抢键盘焦点（离屏可用，与发送前纠偏同款点击）
             

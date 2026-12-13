@@ -34,6 +34,8 @@ user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 user32.ReleaseDC.restype = ctypes.c_int
 user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 user32.PrintWindow.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -387,14 +389,15 @@ def is_voice_duration_text(text):
     return False, 0
 
 
-def detect_pending_voice_bubbles(ocr_res, img_wechat, layout, chat_bubbles):
+def detect_pending_voice_bubbles(ocr_res, img_wechat, layout, chat_bubbles, scale=1.0):
     """
     检测位于最后一条我方绿底气泡下方的左侧未转写语音气泡。
-    若该语音气泡正下方已存在转写文字气泡，则视为已转写并跳过。
+    若该语音气泡正下方已存在转写文字气泡，则视为已转写并跳过（支持多屏高 DPI 自适应）。
     """
     if not ocr_res or img_wechat is None:
         return []
 
+    s = max(1.0, min(3.0, float(scale or 1.0)))
     W, H = img_wechat.size
     arr = np.array(img_wechat, dtype=np.uint8)
     chat_start_x = int(layout["chat_start_x"])
@@ -432,8 +435,8 @@ def detect_pending_voice_bubbles(ocr_res, img_wechat, layout, chat_bubbles):
 
         is_voice, sec = is_voice_duration_text(c_clean)
         if is_voice:
-            # 语音时长数字靠气泡右侧，往左偏移一点点更贴近语音气泡正中
-            bubble_click_x = max(chat_start_x + 75, int(cx - 18))
+            # 语音时长数字靠气泡右侧，按 DPI 缩放往左偏移更贴近语音气泡正中
+            bubble_click_x = max(chat_start_x + int(round(75 * s)), int(cx - round(18 * s)))
             voice_cands.append({
                 "cx": bubble_click_x,
                 "cy": int(cy),
@@ -446,13 +449,15 @@ def detect_pending_voice_bubbles(ocr_res, img_wechat, layout, chat_bubbles):
             if not re.match(r'^\d{1,2}:\d{2}$', c_clean):
                 left_other_ys.append((cy, c_clean))
 
-    # 若语音气泡下方 18~54px 内紧贴了一段非语音文本（微信原生已展开转写框），跳过；
-    # 避免将 60px+ 下方好友另发的普通文字气泡误判为已转写
+    # 若语音气泡下方 18*s ~ 58*s px 内紧贴了一段非语音文本（微信原生已展开转写框），跳过；
+    # 兼容 200% 4K 高分屏，同时避免将更下方好友另发的普通文字气泡误判为已转写
+    dy_min = int(round(18 * s))
+    dy_max = int(round(58 * s))
     pending = []
     for vc in voice_cands:
         already_transcribed = False
         for oy, otxt in left_other_ys:
-            if 18 <= (oy - vc["cy"]) <= 54 and len(otxt) >= 2:
+            if dy_min <= (oy - vc["cy"]) <= dy_max and len(otxt) >= 2:
                 already_transcribed = True
                 break
         if not already_transcribed:
@@ -480,13 +485,16 @@ def _post_left_click(hwnd, client_x, client_y):
     user32.PostMessageW(hwnd, 0x0202, 0x0000, lParam)
 
 
-def _find_wechat_popup_menus(main_hwnd):
-    """枚举与微信主窗口同 PID 的可见右键悬浮菜单窗口"""
+def _find_wechat_popup_menus(main_hwnd, scale=1.0):
+    """枚举与微信主窗口同 PID 的可见右键悬浮菜单窗口（支持高 DPI 尺寸自适应）"""
     main_pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(main_hwnd, ctypes.byref(main_pid))
     if not main_pid.value:
         return []
 
+    s = max(1.0, min(3.0, float(scale or 1.0)))
+    min_w, max_w = int(round(70 * s)), int(round(360 * s))
+    min_h, max_h = int(round(50 * s)), int(round(620 * s))
     menus = []
 
     def enum_proc(h, lp):
@@ -501,8 +509,8 @@ def _find_wechat_popup_menus(main_hwnd):
             return True
         w = rect.right - rect.left
         h_px = rect.bottom - rect.top
-        # 微信右键菜单典型尺寸：宽 70~320px，高 50~560px
-        if 70 <= w <= 340 and 50 <= h_px <= 560:
+        # 微信右键菜单典型尺寸（按 DPI 等比缩放，兼容 200%/250% 4K 屏）
+        if min_w <= w <= max_w and min_h <= h_px <= max_h:
             cls_buf = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(h, cls_buf, 256)
             menus.append((h, rect, w, h_px, cls_buf.value))
@@ -556,28 +564,44 @@ def _grab_small_window(hwnd, w, h, rect):
 
     if img is not None and np.array(img).max() > 10:
         return img
-    if rect.left >= -50 and rect.top >= -50:
-        try:
-            return ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom)).convert("RGB")
-        except Exception:
-            pass
+    try:
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78)) or 1920  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79)) or 1080  # SM_CYVIRTUALSCREEN
+        in_virtual_screen = (
+            rect.right > vx and rect.left < (vx + vw)
+            and rect.bottom > vy and rect.top < (vy + vh)
+        )
+        if in_virtual_screen:
+            return ImageGrab.grab(
+                bbox=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+                all_screens=True,
+            ).convert("RGB")
+    except Exception:
+        pass
     return None
 
 
-def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=None):
+def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=None, scale=1.0):
     """
     安全触发 PC 微信原生「转文字」：
     1. 右键点击语音气泡（0 鼠标物理移动）
     2. 枚举微信右键菜单弹窗并 OCR，严格匹配「转文字」后才点击其中心坐标（绝不盲点偏移！）
     3. 未找到「转文字」时立即发 ESC 关闭菜单并安全跳过
-    4. 轮询等待下方转写文本渲染出现（最长 2.5s）
+    4. 轮询等待下方转写文本渲染出现（最长 4.0s）
     """
     def _log(msg):
         if log_fn:
             log_fn(msg)
 
+    s = max(1.0, min(3.0, float(scale or 1.0)))
     cx, cy = int(voice_bubble["cx"]), int(voice_bubble["cy"])
     dur = voice_bubble.get("duration", 0)
+    dx_left = int(round(40 * s))
+    dx_right = int(round(280 * s))
+    dy_top = int(round(12 * s))
+    dy_bot = int(round(110 * s))
     _log(f"🎙️ [语音识别] 检测到好友 {dur}\" 未转写语音，正在安全触发微信「转文字」...")
 
     # 抓取点击前语音下方局部像素用于检测转写是否渲染完成
@@ -585,18 +609,18 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
     before_hash = None
     if img_before is not None:
         W, H = img_before.size
-        patch_b = np.array(img_before)[max(0, cy + 12):min(H, cy + 110), max(0, cx - 40):min(W, cx + 280)]
+        patch_b = np.array(img_before)[max(0, cy + dy_top):min(H, cy + dy_bot), max(0, cx - dx_left):min(W, cx + dx_right)]
         before_hash = hashlib.md5(patch_b.tobytes()).hexdigest()
 
     # 右键前先快照已存在的同 PID 小窗，避免误触/误关名片或通话浮窗
-    pre_menu_hwnds = {m[0] for m in _find_wechat_popup_menus(hwnd)}
+    pre_menu_hwnds = {m[0] for m in _find_wechat_popup_menus(hwnd, scale=s)}
 
     # 1. 发送局部右键
     _post_right_click(hwnd, cx, cy)
     time.sleep(0.30)
 
     # 2. 查找新弹出的微信右键菜单并 OCR 精准寻找「转文字」
-    all_menus = _find_wechat_popup_menus(hwnd)
+    all_menus = _find_wechat_popup_menus(hwnd, scale=s)
     menus = [m for m in all_menus if m[0] not in pre_menu_hwnds] or all_menus
     clicked_ok = False
     for m_hwnd, m_rect, mw, mh, m_cls in menus:
@@ -640,8 +664,8 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
         img_now, _, _ = grab_fn(hwnd)
         if img_now is not None and before_hash is not None:
             W, H = img_now.size
-            x1, y1 = max(0, cx - 40), max(0, cy + 12)
-            x2, y2 = min(W, cx + 280), min(H, cy + 110)
+            x1, y1 = max(0, cx - dx_left), max(0, cy + dy_top)
+            x2, y2 = min(W, cx + dx_right), min(H, cy + dy_bot)
             patch_arr = np.array(img_now)[y1:y2, x1:x2]
             if patch_arr.size == 0:
                 continue

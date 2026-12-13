@@ -43,11 +43,11 @@ knowledge_base/
 *.pid
 *.log
 *.tmp
+*.corrupt_*.bak
 
 # Environment variables & secrets
 .env
 .env.*
-!.env.example
 
 # IDE & OS files
 .vscode/
@@ -59,3 +59,5 @@ Thumbs.db
 
 # Local notes & documentation
 口述文案*.md
+流程图*.md
+流程图*.html

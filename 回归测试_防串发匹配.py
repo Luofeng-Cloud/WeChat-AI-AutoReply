@@ -29,7 +29,15 @@ def extract(path, names, ns):
             exec(compile(ast.get_source_segment(src, node), path, "exec"), ns)
     return ns
 
-ns = extract(BOT, {"normalize_for_match", "is_group_chat_name", "is_name_matched_strict"}, {"re": re})
+ns = extract(BOT, {
+    "_GROUP_KEYWORDS_RE",
+    "_GROUP_TAIL_NAME_RE",
+    "_HEADER_TYPING_SUFFIX_RE",
+    "_has_group_member_count",
+    "normalize_for_match",
+    "is_group_chat_name",
+    "is_name_matched_strict",
+}, {"re": re})
 is_group_chat_name = ns["is_group_chat_name"]
 is_name_matched_strict = ns["is_name_matched_strict"]
 
@@ -57,20 +65,33 @@ for name in ["张三你好啊今天天气真好", "张三12:30"]:
     got, _ = is_name_matched_strict(name, ["张三"])
     check(f"拒绝(取舍) {name!r}", got, False)
 
-print("=== 4. 群聊防火墙基线（P1 待修，本批不改其行为） ===")
+print("=== 4. 群聊防火墙与左栏预览防误伤 ===")
 check("真群 吃喝玩乐(25)", is_group_chat_name("吃喝玩乐(25)"), True)
 check("真群 吃喝玩乐 (25) 好的", is_group_chat_name("吃喝玩乐 (25) 好的"), True)
 check("正常好友行", is_group_chat_name("张三 好的收到"), False)
-check("已知误伤(基线) '张三 明天群聊里说'", is_group_chat_name("张三 明天群聊里说"), True)
+check("白名单左栏预览含'群聊'不误伤", is_name_matched_strict("张三 明天群聊里说", ["张三"])[0], True)
+check("白名单左栏紧跟短群后缀仍拦截", is_name_matched_strict("张三 工作群", ["张三"])[0], False)
+check("白名单左栏带群人数仍拦截", is_name_matched_strict("张三 (25)", ["张三"])[0], False)
+
+print("=== 4b. 右栏顶栏严格模式防串发 (is_header=True) ===")
+check("顶栏拒绝复合名 'feng wang' vs ['feng']", is_name_matched_strict("feng wang", ["feng"], is_header=True)[0], False)
+check("顶栏拒绝带空格名 '张总 北京' vs ['张总']", is_name_matched_strict("张总 北京", ["张总"], is_header=True)[0], False)
+check("顶栏拒绝4字短名 'alex' vs ['alexa']", is_name_matched_strict("alex", ["alexa"], is_header=True)[0], False)
+check("左栏拒绝4字短名 '欧阳娜娜' vs ['欧阳娜娜姐']", is_name_matched_strict("欧阳娜娜", ["欧阳娜娜姐"], is_header=False)[0], False)
+check("顶栏放行输入状态 '张三 对方正在输入...'", is_name_matched_strict("张三 对方正在输入...", ["张三"], is_header=True)[0], True)
+check("顶栏放行真实省略号截断 '欧阳娜娜...'", is_name_matched_strict("欧阳娜娜...", ["欧阳娜娜姐"], is_header=True)[0], True)
+check("左栏放行真实省略号截断 '欧阳娜娜...'", is_name_matched_strict("欧阳娜娜...", ["欧阳娜娜姐"], is_header=False)[0], True)
 
 print("=== 5. 配置 null/脏数据防崩（GUI load_config 归一化） ===")
-ns2 = {"os": os, "json": json, "print": print, "re": re, "CONFIG_FILE": None}
+ns2 = {"os": os, "json": json, "print": print, "re": re, "shutil": __import__("shutil"), "time": __import__("time"), "CONFIG_FILE": None}
 extract(GUI, {"DEFAULT_PROMPTS", "load_config"}, ns2)
 tmp = os.path.join(tempfile.gettempdir(), "_reg_cfg_null.json")
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump({"whitelist": None, "blacklist": ["微信支付", 123, None], "system_prompt": "x"}, f)
 ns2["CONFIG_FILE"] = tmp
-cfg = ns2["load_config"](object())
+class _DummyGui:
+    pass
+cfg = ns2["load_config"](_DummyGui())
 check("whitelist=null → []", cfg.get("whitelist"), [])
 check("blacklist 混入数字/None → 仅留字符串", cfg.get("blacklist"), ["微信支付"])
 os.remove(tmp)
