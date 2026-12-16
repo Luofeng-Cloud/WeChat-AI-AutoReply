@@ -7,7 +7,7 @@
 *100% 物理鼠标 0 移动 · 虚拟离屏隐形挂载 · 毫秒级视觉双轨感知 · 白名单硬核物理防火墙*
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.0.2-brightgreen?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v2.0.3-brightgreen?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">

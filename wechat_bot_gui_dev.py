@@ -97,6 +97,10 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
 user32.SetWindowPos.argtypes = [wintypes.HWND, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
@@ -266,6 +270,30 @@ def _get_hwnd_process_name(hwnd) -> str:
     return ""
 
 
+def _get_window_effective_size(hwnd) -> tuple[int, int]:
+    """获取窗口的有效尺寸 (最小化时 Windows 只给出 157x25 的占位矩形，需回退到正常放置尺寸)。"""
+    try:
+        rect = wintypes.RECT()
+        has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+        w_px = (rect.right - rect.left) if has_rect else 0
+        h_px = (rect.bottom - rect.top) if has_rect else 0
+    except Exception:
+        w_px = h_px = 0
+    try:
+        if user32.IsIconic(hwnd):
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+            if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+                r = wp.rcNormalPosition
+                nw = r.right - r.left
+                nh = r.bottom - r.top
+                if nw > 0 and nh > 0:
+                    return int(nw), int(nh)
+    except Exception:
+        pass
+    return int(w_px), int(h_px)
+
+
 def _is_valid_wechat_hwnd(hwnd) -> tuple[bool, int | None]:
     """Fast check whether a cached HWND is still an active non-shell WeChat main window."""
     if not hwnd or not user32.IsWindow(hwnd):
@@ -282,10 +310,7 @@ def _is_valid_wechat_hwnd(hwnd) -> tuple[bool, int | None]:
         return False, None
     if not proc_name and not is_wx_v3:
         return False, None
-    rect = wintypes.RECT()
-    has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
-    w_px = (rect.right - rect.left) if has_rect else 0
-    h_px = (rect.bottom - rect.top) if has_rect else 0
+    w_px, h_px = _get_window_effective_size(hwnd)
     if w_px < 300 or h_px < 200:
         return False, None
     wname = ctypes.create_unicode_buffer(256)
@@ -331,12 +356,10 @@ def get_wechat_hwnd(force_refresh: bool = False):
             wname = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, wname, 256)
             t = wname.value
-            rect = wintypes.RECT()
-            has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
-            w_px = (rect.right - rect.left) if has_rect else 0
-            h_px = (rect.bottom - rect.top) if has_rect else 0
+            w_px, h_px = _get_window_effective_size(hwnd)
             area = max(0, w_px) * max(0, h_px)
             is_vis = bool(user32.IsWindowVisible(hwnd))
+            is_iconic = bool(user32.IsIconic(hwnd))
 
             # 微信 4.0 空壳代理窗口：标题固定为 "Weixin" 且不可见或尺寸极小（不误隐藏英文版微信真实主窗）
             is_shell = t == "Weixin" and (not is_vis or w_px < 300 or h_px < 200)
@@ -351,15 +374,15 @@ def get_wechat_hwnd(force_refresh: bool = False):
             if w_px >= 300 and h_px >= 200:
                 is_main_title = t in ("微信", "WeChat", "Weixin")
                 ver = 4 if is_wx_v4 else 3
-                candidates.append((is_main_title, is_vis, area, hwnd, ver))
+                candidates.append((is_main_title, is_vis, not is_iconic, area, hwnd, ver))
         return True
 
     cb = WNDENUMPROC(enum_proc)
     user32.EnumWindows(cb, 0)
 
     if candidates:
-        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-        hwnd, ver = candidates[0][3], candidates[0][4]
+        candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        hwnd, ver = candidates[0][4], candidates[0][5]
         with _wx_hwnd_lock:
             _cached_wx_hwnd, _cached_wx_ver = hwnd, ver
         return hwnd, ver
@@ -600,6 +623,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self._last_ui_wx = None
         self._last_ui_bot = None
         self._last_ui_offscreen = None
+        self._last_bot_iconic_paused = False
         self._signals = _BridgeSignals(self)
         self._signals.monitorUpdated.connect(self._apply_monitor_state)
         self._signals.sandboxFinished.connect(self._on_sandbox_finished)
@@ -685,6 +709,12 @@ class WeChatBotGUI(FramelessMainWindow):
         self.homePage = HomePage(self)
         for lbl in (self.homePage.lblWxStatus, self.homePage.lblBotStatus):
             lbl.setFont(build_ui_font(14, QFont.Weight.DemiBold))
+            # 状态标签强制单行显示：避免启动/停止时卡片高度跳动（关闭自动换行与向下拉伸）
+            lbl.setWordWrap(False)
+            lbl.setMinimumHeight(lbl.fontMetrics().height())
+        self.homePage.lblBotStatus.setToolTip(
+            "启动前请将微信左侧消息列表滑至顶层，防止消息识别不到"
+        )
         self.enginePage = EnginePage(self)
         self.promptPage = PromptPage(list(DEFAULT_PROMPTS.keys()), self)
         self.whitelistPage = WhitelistPage(self)
@@ -892,29 +922,23 @@ class WeChatBotGUI(FramelessMainWindow):
         return x, y, w, h
 
     def closeEvent(self, event):
-        """Restore off-screen WeChat window and stop background threads on exit."""
+        """Stop background AI daemon and restore off-screen WeChat window on exit."""
+        # 1) 先停掉界面监控，避免退出过程中的回调继续触发
+        self.is_monitoring = False
+
+        # 2) 关闭控制中心 = 连带停止后台 AI 自动回复守护进程（含清理 pid 文件）
         try:
-            hwnd, _ = get_wechat_hwnd()
-            if hwnd:
-                rect = wintypes.RECT()
-                user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                if not user32.IsIconic(hwnd) and _is_rect_offscreen(rect):
-                    x, y, w, h = self._sanitize_window_rect(
-                        self.config_data.get("saved_window_rect")
-                    )
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                    user32.SetWindowPos(
-                        hwnd,
-                        0,
-                        x,
-                        y,
-                        w,
-                        h,
-                        0x0040 | 0x0010,
-                    )
+            self.kill_bot_processes()
         except Exception:
             pass
-        self.is_monitoring = False
+
+        # 3) 把离屏中的微信召回桌面（静默还原，不抢焦点）
+        try:
+            self._restore_wechat_from_offscreen(
+                bring_to_front=False, update_ui=False
+            )
+        except Exception:
+            pass
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.removeEventFilter(self)
@@ -2250,6 +2274,14 @@ class WeChatBotGUI(FramelessMainWindow):
     def _on_bot_action_finished(self, level: str, title: str, content: str):
         self._bot_action_busy = False
         self._set_bot_buttons_enabled(True)
+        # 停止守护时微信已从离屏释放回原位，同步切换按钮文案（仅在主线程操作控件）
+        if title == "已停止" and "还原回桌面" in (content or ""):
+            try:
+                self._last_ui_offscreen = False
+                self.homePage.btnHideWx.setText("隐藏微信至离屏")
+                self.homePage.btnHideWx.setIconName("hide")
+            except Exception:
+                pass
         if level == "success":
             self._toast_success(title, content)
         elif level == "info":
@@ -2263,6 +2295,24 @@ class WeChatBotGUI(FramelessMainWindow):
         self._bot_action_busy = True
         self._set_bot_buttons_enabled(False)
         self.save_ui_to_config(show_msg=False)
+
+        # 方案 B：点击启动时只要微信尚未处于离屏空间（无论是最小化还是在桌面显示），
+        # 就自动将其移入离屏，使后台守护进程拉起后立即恢复全速自动回复（仅在点击启动这一刻执行一次）。
+        auto_offscreened = False
+        try:
+            wx_hwnd, _ = get_wechat_hwnd(force_refresh=True)
+            if wx_hwnd:
+                wx_rect = wintypes.RECT()
+                user32.GetWindowRect(wx_hwnd, ctypes.byref(wx_rect))
+                wx_iconic = bool(user32.IsIconic(wx_hwnd))
+                # 已离屏则跳过重复移动；其余情况（最小化 / 桌面显示）一律自动移入离屏
+                if wx_iconic or not _is_rect_offscreen(wx_rect):
+                    self._move_wechat_offscreen(
+                        wx_hwnd, rect=wx_rect, is_iconic=wx_iconic
+                    )
+                    auto_offscreened = True
+        except Exception:
+            auto_offscreened = False
 
         def _worker():
             com_hr = _ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
@@ -2314,11 +2364,18 @@ class WeChatBotGUI(FramelessMainWindow):
                             alive = True
                             break
                     if alive:
-                        msg = (
-                            "success",
-                            "启动成功",
-                            "微信 AI 自动回复守护进程已在后台静默启动（无黑框模式）！",
-                        )
+                        if auto_offscreened:
+                            msg = (
+                                "success",
+                                "启动成功",
+                                "微信已自动移入离屏空间，AI 自动回复守护进程已在后台静默启动！",
+                            )
+                        else:
+                            msg = (
+                                "success",
+                                "启动成功",
+                                "微信 AI 自动回复守护进程已在后台静默启动（无黑框模式）！",
+                            )
                     else:
                         msg = (
                             "error",
@@ -2359,7 +2416,22 @@ class WeChatBotGUI(FramelessMainWindow):
                         f"后台进程 (PID {pid}) 未能终止（可能以更高权限运行），请以管理员身份重试或手动结束进程。",
                     )
                 else:
-                    msg = ("info", "已停止", "已停止所有微信 AI 自动回复后台守护进程。")
+                    # 停止守护 = 直接从离屏状态释放，把微信还原回启动前的桌面位置（不置顶不抢焦点）
+                    restored = None
+                    try:
+                        restored = self._restore_wechat_from_offscreen(
+                            bring_to_front=False, update_ui=False
+                        )
+                    except Exception:
+                        restored = None
+                    if restored:
+                        msg = (
+                            "info",
+                            "已停止",
+                            "已停止所有后台守护进程，并已将微信还原回桌面原位置。",
+                        )
+                    else:
+                        msg = ("info", "已停止", "已停止所有微信 AI 自动回复后台守护进程。")
             except Exception as e:
                 msg = ("error", "错误", f"停止失败: {e}")
 
@@ -2374,6 +2446,93 @@ class WeChatBotGUI(FramelessMainWindow):
     def restart_bot(self):
         self.start_bot()
 
+    def _move_wechat_offscreen(self, hwnd, rect=None, is_iconic=None):
+        """把微信窗口移入离屏隐形空间 (兼容最小化态：先 SW_RESTORE 恢复渲染再移动)。
+
+        返回 (off_x, off_y, w, h) 表示最终的离屏坐标与尺寸。
+        """
+        if rect is None:
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if is_iconic is None:
+            is_iconic = bool(user32.IsIconic(hwnd))
+
+        if not is_iconic and not _is_rect_offscreen(rect):
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w >= 400 and h >= 300:
+                self.config_data["saved_window_rect"] = [
+                    int(rect.left),
+                    int(rect.top),
+                    int(w),
+                    int(h),
+                ]
+                self.save_config()
+        elif is_iconic:
+            norm_rect = get_wechat_normal_rect(hwnd)
+            if norm_rect:
+                self.config_data["saved_window_rect"] = norm_rect
+                self.save_config()
+
+        _, _, w, h = self._sanitize_window_rect(
+            self.config_data.get("saved_window_rect")
+        )
+        off_x, off_y = _compute_offscreen_origin(w, h)
+
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetWindowPos(hwnd, 0, off_x, off_y, w, h, 0x0040 | 0x0010)
+
+        if is_iconic:
+            # 最小化状态下 SW_RESTORE + SetWindowPos 会被 Qt5 异步还原流程打断，
+            # 沉降一小段时间后复查一次，确保微信真的落入离屏隐形空间。
+            time.sleep(0.06)
+            chk = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(chk))
+            if user32.IsIconic(hwnd) or not _is_rect_offscreen(chk):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE 再来一次
+                user32.SetWindowPos(hwnd, 0, off_x, off_y, w, h, 0x0040 | 0x0010)
+
+        self._last_ui_offscreen = True
+        self.homePage.btnHideWx.setText("召唤微信回桌面")
+        self.homePage.btnHideWx.setIconName("view")
+        return off_x, off_y, w, h
+
+    def _restore_wechat_from_offscreen(self, bring_to_front: bool = False, update_ui: bool = True):
+        """把处于离屏状态的微信还原回启动前的桌面位置。
+
+        bring_to_front=False（停止守护 / 退出释放）：仅静默还原位置，不置顶不抢焦点。
+        bring_to_front=True（召唤微信回桌面）：还原位置的同时置于所有窗口最顶层并激活。
+        不在离屏状态时返回 None。
+        """
+        hwnd, _ = get_wechat_hwnd()
+        if not hwnd:
+            return None
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if bool(user32.IsIconic(hwnd)) or not _is_rect_offscreen(rect):
+            return None
+
+        x, y, w, h = self._sanitize_window_rect(
+            self.config_data.get("saved_window_rect")
+        )
+
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if bring_to_front:
+            # 召唤微信回桌面：还原位置 + 瞬时置顶 + 夺取焦点
+            user32.SetWindowPos(hwnd, -1, x, y, w, h, 0x0040)  # HWND_TOPMOST | SWP_SHOWWINDOW
+            user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0003)  # HWND_NOTOPMOST | SWP_NOSIZE | SWP_NOMOVE
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+        else:
+            # 停止守护 / 退出：仅释放回原位置，保留 SWP_NOACTIVATE 不抢当前焦点
+            user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0040 | 0x0010)
+
+        if update_ui:
+            self._last_ui_offscreen = False
+            self.homePage.btnHideWx.setText("隐藏微信至离屏")
+            self.homePage.btnHideWx.setIconName("hide")
+        return x, y, w, h
+
     def toggle_offscreen_wechat(self):
         try:
             hwnd, _ = get_wechat_hwnd()
@@ -2386,46 +2545,18 @@ class WeChatBotGUI(FramelessMainWindow):
             is_truly_offscreen = (not is_iconic) and _is_rect_offscreen(rect)
 
             if is_truly_offscreen:
-                x, y, w, h = self._sanitize_window_rect(
-                    self.config_data.get("saved_window_rect")
+                restored = self._restore_wechat_from_offscreen(
+                    bring_to_front=True, update_ui=True
                 )
-
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0040 | 0x0010)
-                self._last_ui_offscreen = False
-                self.homePage.btnHideWx.setText("隐藏微信至离屏")
-                self.homePage.btnHideWx.setIconName("hide")
-                self._toast_success(
-                    "已召回微信", f"已还原到桌面 ({x}, {y})，尺寸 {w}x{h}"
-                )
+                if restored:
+                    x, y, w, h = restored
+                    self._toast_success(
+                        "已召回微信", f"已还原到桌面最前端 ({x}, {y})，尺寸 {w}x{h}"
+                    )
+                else:
+                    self._toast_warning("提示", "未检测到处于离屏状态的微信窗口！")
             else:
-                if not is_iconic and not _is_rect_offscreen(rect):
-                    w = rect.right - rect.left
-                    h = rect.bottom - rect.top
-                    if w >= 400 and h >= 300:
-                        self.config_data["saved_window_rect"] = [
-                            int(rect.left),
-                            int(rect.top),
-                            int(w),
-                            int(h),
-                        ]
-                        self.save_config()
-                elif is_iconic:
-                    norm_rect = get_wechat_normal_rect(hwnd)
-                    if norm_rect:
-                        self.config_data["saved_window_rect"] = norm_rect
-                        self.save_config()
-
-                _, _, w, h = self._sanitize_window_rect(
-                    self.config_data.get("saved_window_rect")
-                )
-                off_x, off_y = _compute_offscreen_origin(w, h)
-
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                user32.SetWindowPos(hwnd, 0, off_x, off_y, w, h, 0x0040 | 0x0010)
-                self._last_ui_offscreen = True
-                self.homePage.btnHideWx.setText("召唤微信回桌面")
-                self.homePage.btnHideWx.setIconName("view")
+                self._move_wechat_offscreen(hwnd, rect=rect, is_iconic=is_iconic)
                 self._toast_success(
                     "已隐藏至离屏",
                     "微信已移入离屏隐形空间，桌面零占位，后台 AI 依然全速秒回！",
@@ -2559,15 +2690,16 @@ class WeChatBotGUI(FramelessMainWindow):
             tick = 0
             while self.is_monitoring:
                 wx_offscreen = False
+                is_iconic = False
                 try:
                     hwnd, ver = get_wechat_hwnd(force_refresh=(tick % 10 == 0))
                     if hwnd:
-                        wx_text = f"🟢 正常连接 (WeChat {ver}.x, HWND: {hwnd})"
-                        wx_color = "#107c41"
                         rect = wintypes.RECT()
                         user32.GetWindowRect(hwnd, ctypes.byref(rect))
                         is_iconic = bool(user32.IsIconic(hwnd))
                         wx_offscreen = (not is_iconic) and _is_rect_offscreen(rect)
+                        wx_text = f"🟢 正常连接 (WeChat {ver}.x, HWND: {hwnd})"
+                        wx_color = "#107c41"
                     else:
                         wx_text = "🔴 未检测到窗口 (请先登录打开微信)"
                         wx_color = "#d83b01"
@@ -2578,10 +2710,15 @@ class WeChatBotGUI(FramelessMainWindow):
                 try:
                     running, pid = self.is_bot_running()
                     if running:
-                        bot_text = f"🟢 正在运行 (PID: {pid})"
-                        bot_color = "#107c41"
+                        if hwnd and is_iconic:
+                            # AI 运行期间微信被最小化：暂缓抓图，明确告知恢复方式
+                            bot_text = f"🟡 已暂停 (PID: {pid} · 微信已最小化)"
+                            bot_color = "#c27803"
+                        else:
+                            bot_text = f"🟢 正在运行 (PID: {pid})"
+                            bot_color = "#107c41"
                     else:
-                        bot_text = "⚪ 未启动"
+                        bot_text = "⚪ 未启动（请将左侧消息列表滑至顶层，防漏识别）"
                         bot_color = "#777777"
                 except Exception:
                     bot_text = "⚪ 检测中..."
@@ -2652,6 +2789,7 @@ class WeChatBotGUI(FramelessMainWindow):
         color_pairs = {
             "#107c41": ("#107c41", "#34d399"),
             "#d83b01": ("#d83b01", "#fb923c"),
+            "#c27803": ("#b45309", "#fbbf24"),
             "#777777": ("#6b7280", "#9ca3af"),
         }
 
@@ -2668,6 +2806,32 @@ class WeChatBotGUI(FramelessMainWindow):
             bot_l, bot_d = color_pairs.get(bot_color, (bot_color, bot_color))
             self.homePage.lblBotStatus.setText(bot_text)
             self.homePage.lblBotStatus.setTextColor(bot_l, bot_d)
+            # 悬停提示按当前状态同步（完整说明在 ToolTip 中，不占用单行卡片空间）
+            try:
+                if bot_color == "#777777" and bot_text.startswith("⚪ 未启动"):
+                    self.homePage.lblBotStatus.setToolTip(
+                        "启动前请将微信左侧消息列表滑至顶层，防止消息识别不到"
+                    )
+                elif bot_color == "#c27803":
+                    self.homePage.lblBotStatus.setToolTip(
+                        "微信已被最小化，AI 暂缓抓图回复；还原窗口或点击「隐藏微信至离屏」即可恢复。"
+                    )
+                else:
+                    self.homePage.lblBotStatus.setToolTip("")
+            except Exception:
+                pass
+
+        # 边沿触发：AI 运行期间微信刚被最小化时弹一次提示，持续最小化不重复弹窗
+        is_paused_iconic = (bot_color == "#c27803")
+        if is_paused_iconic and not self._last_bot_iconic_paused:
+            try:
+                self._toast_warning(
+                    "自动回复已暂停",
+                    "检测到微信在 AI 运行期间被最小化，还原窗口或点击「隐藏微信至离屏」即可恢复。",
+                )
+            except Exception:
+                pass
+        self._last_bot_iconic_paused = is_paused_iconic
 
         if wx_offscreen != self._last_ui_offscreen:
             self._last_ui_offscreen = wx_offscreen

@@ -62,6 +62,8 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.c_void_p]
+user32.GetWindowPlacement.restype = wintypes.BOOL
 user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 user32.PrintWindow.restype = wintypes.BOOL
 user32.GetForegroundWindow.argtypes = []
@@ -238,6 +240,8 @@ LAST_HEADER_OCR = None
 LAST_SIDEBAR_OCR = None
 LAST_CHAT_OCR = None
 _LAST_CALIBRATED_LOG_KEY = None
+# 微信被最小化时的“暂停监听”边沿标记（只用于避免重复刷日志）
+_WECHAT_ICONIC_PAUSED = False
 
 def _lru_set(od, key, val, max_size=_STATE_CACHE_MAX):
     """有界 LRU 字典写入，防止长时挂机内存无限增长"""
@@ -683,6 +687,42 @@ def _get_hwnd_process_name(hwnd):
                 pass
     return ""
 
+class WINDOWPLACEMENT(ctypes.Structure):
+    """Win32 WINDOWPLACEMENT 结构体 (用于读取窗口正常放置位置与尺寸)。"""
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
+
+
+def _get_window_effective_size(hwnd):
+    """获取窗口有效尺寸：最小化时 GetWindowRect 只返回 157x25 占位矩形，回退到正常放置尺寸。"""
+    try:
+        rect = wintypes.RECT()
+        has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+        w_px = (rect.right - rect.left) if has_rect else 0
+        h_px = (rect.bottom - rect.top) if has_rect else 0
+    except Exception:
+        w_px = h_px = 0
+    try:
+        if user32.IsIconic(hwnd):
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+            if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+                r = wp.rcNormalPosition
+                nw = r.right - r.left
+                nh = r.bottom - r.top
+                if nw > 0 and nh > 0:
+                    return int(nw), int(nh)
+    except Exception:
+        pass
+    return int(w_px), int(h_px)
+
+
 def get_wechat_hwnd():
     ensure_default_desktop()
     candidates = []
@@ -703,12 +743,10 @@ def get_wechat_hwnd():
             wname = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, wname, 256)
             t = wname.value
-            rect = wintypes.RECT()
-            has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
-            w_px = (rect.right - rect.left) if has_rect else 0
-            h_px = (rect.bottom - rect.top) if has_rect else 0
+            w_px, h_px = _get_window_effective_size(hwnd)
             area = max(0, w_px) * max(0, h_px)
             is_vis = bool(user32.IsWindowVisible(hwnd))
+            is_iconic = bool(user32.IsIconic(hwnd))
 
             # 微信 4.0 空壳代理窗口：标题固定为 "Weixin" 且不可见或尺寸极小（避免误藏英文版微信真实大主窗）
             is_shell = (t == "Weixin" and (not is_vis or w_px < 300 or h_px < 200))
@@ -724,15 +762,15 @@ def get_wechat_hwnd():
             if w_px >= 300 and h_px >= 200:
                 # 优先选标题为 "微信"/"WeChat"/"Weixin" 且面积最大的可见窗口
                 is_main_title = t in ("微信", "WeChat", "Weixin")
-                candidates.append((is_main_title, is_vis, area, hwnd, ver))
+                candidates.append((is_main_title, is_vis, not is_iconic, area, hwnd, ver))
         return True
         
     cb = WNDENUMPROC(enum_proc)
     user32.EnumWindows(cb, 0)
     
     if candidates:
-        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-        return candidates[0][3], candidates[0][4]
+        candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        return candidates[0][4], candidates[0][5]
     return None, None
 
 def grab_wechat_window(hwnd):
@@ -1734,7 +1772,21 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
 def scan_and_reply_wechat(hwnd):
     global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
     global LAST_LAYOUT_KEY, LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
+    global _WECHAT_ICONIC_PAUSED
     ensure_default_desktop()
+    # 微信被最小化时客户区不渲染 (GetWindowRect 只剩 157x25 占位)，此时无图可抓，直接跳过本轮，
+    # 严禁擅自后台强行 SW_RESTORE 打断用户操作。
+    try:
+        if user32.IsIconic(hwnd):
+            if not _WECHAT_ICONIC_PAUSED:
+                _WECHAT_ICONIC_PAUSED = True
+                log("⏸️ [暂停监听] 检测到微信已被最小化，AI 暂缓抓图回复（还原微信或点「隐藏微信至离屏」即可恢复）。")
+            return
+        if _WECHAT_ICONIC_PAUSED:
+            _WECHAT_ICONIC_PAUSED = False
+            log("▶️ [恢复监听] 微信窗口已还原/离屏，AI 自动回复已恢复运行。")
+    except Exception:
+        pass
     cfg = load_config()
     
     img_wechat, rect, scale = grab_wechat_window(hwnd)
@@ -2165,6 +2217,7 @@ def _acquire_single_instance_mutex():
         return True
 
 def main_loop():
+    global _WECHAT_ICONIC_PAUSED
     if not _acquire_single_instance_mutex():
         log("⚠️ [单实例保护] 检测到当前目录已有一个微信 AI 自动回复守护进程在运行，本次重复启动已自动退出。")
         return
@@ -2186,6 +2239,10 @@ def main_loop():
             hwnd, ver = get_wechat_hwnd()
             if hwnd:
                 scan_and_reply_wechat(hwnd)
+            else:
+                # 微信窗口被关闭/重开：重置暂停标记，避免下次恢复时状态错乱
+                if _WECHAT_ICONIC_PAUSED:
+                    _WECHAT_ICONIC_PAUSED = False
             cfg = load_config()
             interval = cfg_float(cfg, "check_interval_seconds", 0.8)
             time.sleep(interval)
