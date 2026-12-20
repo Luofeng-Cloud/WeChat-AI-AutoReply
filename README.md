@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">
-  <a href="LICENSE">
+  <a href="./LICENSE">
     <img src="https://img.shields.io/badge/License-AGPLv3-blue.svg?style=flat-square" alt="License">
   </a>
 </p>
@@ -22,6 +22,7 @@
   <a href="#-架构机制对比">架构对比</a> ·
   <a href="#-极简上手指南-quick-start">快速开始</a> ·
   <a href="#-仓库结构">目录结构</a> ·
+  <a href="#-回归测试与开发协作">回归测试</a> ·
   <a href="#-开源许可证-license">开源协议</a>
 </p>
 
@@ -32,13 +33,13 @@
 ## 🌟 核心技术与产品亮点
 
 - **🖱️ 100% 物理鼠标 0 移动**  
-  摒弃传统自动化工具（PyAutoGUI、按键精灵）抢夺光标的落后方式，采用纯底层的 Win32 消息句柄投递（`PostMessage` / `SendMessage`）。在后台极速切入、粘贴、发送消息，**您的鼠标指针完全不移动、键盘打字不被打断**！
+  摒弃传统自动化工具（PyAutoGUI、按键精灵）抢夺光标的落后方式，点击切换好友与聚焦输入框采用底层 Win32 `PostMessageW` 无痕投递，**物理鼠标 100% 0 移动**；发送瞬间执行毫秒级瞬态焦点切入、剪贴板快照保护与注入，发送完毕自动复原用户原窗口焦点与剪贴板，日常办公近乎无感。
 
 - **👻 虚拟离屏隐形挂载（Off-Screen Mode）**  
-  微信窗口可一键收纳进 Windows 虚拟离屏空间（坐标负向离屏区域），支持最小化窗口尺寸自动识别，桌面 0 弹窗、无视觉干扰。即便微信被完全遮挡或离屏隐身，DWM / PrintWindow 依然能高保真捕捉画面并静默秒回。
+  微信窗口可一键收纳进 Windows 虚拟离屏区域（坐标负向离屏），实现**离屏 0 弹窗、视觉 0 遮挡**，DWM / PrintWindow 依然能高保真后台抓图；检测到微信最小化至任务栏（`IsIconic`）时引擎会自动安全暂停监听（绝不强行弹窗打断用户），还原或切回离屏后自动恢复。
 
 - **👁️ 全分辨率自适应视觉双轨感知**  
-  - **四维分割线自由拉伸校准**：纯 NumPy IQR 抗离群投影 + 两级低对比度适配（`< 3ms`），自动锁定 `sidebar_w`、`chat_start_x`、`titlebar_h`（区分微信 4.0 顶部控制条与聊天顶栏双横线）、`header_h` 与 `input_h`；全面兼容深/浅色主题、100%–250%+ DPI、左栏自由拉伸至窗口 `75%` 宽度及 `3440×1440` 带鱼屏极窄左栏。
+  - **多维分割线自由拉伸校准**：纯 NumPy IQR 抗离群投影 + 两级低对比度适配（`< 3ms`），自动锁定 `sidebar_w`、`chat_start_x`、`titlebar_h`（区分微信 4.0 顶部控制条与聊天顶栏双横线）、`header_h` 与 `input_h`；全面兼容深/浅色主题、100%–250%+ DPI、左栏自由拉伸至窗口 `75%` 宽度及 `3440×1440` 带鱼屏极窄左栏。
   - **顶栏防 `⊕` 越界 + 绿条兜底**：顶栏 OCR 严格锁定在 `chat_start_x` 右侧并过滤纯图标符号，彻底杜绝将左栏搜索框旁的 `⊕` 按钮误识为好友名称；左栏绿底激活项按行绿占比锁定昵称行并自动避开同行时间戳。
   - **局部 ROI 精准裁剪 + 三轨像素哈希缓存**：拆分 Header / Sidebar / Chat 三轨独立哈希与原分辨率 OCR，单侧变动仅重跑对应 1 轨，静态非白名单红点 0 次多余 OCR；发送前两阶段懒裁剪核验仅跑顶栏 ROI。
 
@@ -58,16 +59,19 @@
 
 ```mermaid
 flowchart LR
-    A["DWM / PrintWindow 无痕抓图"] --> B["四维视觉分割线自适应校准 (IQR + DPI)"]
+    A["DWM / PrintWindow 离屏抓图"] --> B["多维分割线自适应校准 (IQR + DPI)"]
     B --> C["三轨像素哈希哨兵 (Header / Sidebar / Chat)"]
-    C -->|无像素变动| D["毫秒级极速跳过 (0 OCR)"]
-    C -->|局部变动| E["原分辨率局部 ROI 裁剪 OCR"]
-    E --> F{"防串发双轨门禁"}
+    C -->|无变动且无红点| D["毫秒级跳过 (0 OCR)"]
+    C -->|局部变动| E["原分辨率分轨 ROI 裁剪 OCR"]
+    E --> F{"双轨门禁 & 防火墙"}
     F -->|群聊 / 黑名单 / 非白名单| G["物理拦截熔断"]
-    F -->|顶栏严格匹配 / 绿条兜底命中| H["动态红点锚定 + 真彩气泡聚合"]
-    H --> I["知识库 BM25 / 多模态上下文推理"]
-    I --> J["沉降复核 + PostMessage 0鼠标秒回"]
-    J --> K["底部真彩绿底差分闭环验收"]
+    F -->|通道A: 当前会话命中| H["真彩气泡聚合 + 语音转文字/识图"]
+    F -->|通道B: 当前已回完且有白名单红点| R["文字锚定红点静默切窗"]
+    R -.-> A
+    H --> S["0.35s 像素沉降 + 顶栏防切窗复核"]
+    S --> I["千人千面人设 + 知识库/多模态推理"]
+    I --> J["发前两阶段顶栏纠偏 + 瞬态切焦秒回并复原"]
+    J --> K["底部/全右栏三态绿底差分闭环验收"]
 ```
 
 ---
@@ -76,9 +80,9 @@ flowchart LR
 
 | 对比维度 | 传统 Hook / 内存注入 | 传统按键精灵 / 坐标点击 | 🤖 本项目 (视觉离屏+消息调度) |
 | :--- | :--- | :--- | :--- |
-| **安全性** | ❌ 易被特征风控/封号 | ⚠️ 易点击漂移 | ✅ **100% 外部感知无注入，零封号风险** |
-| **鼠标干扰** | ✅ 不影响鼠标 | ❌ **严重抢夺光标，无法正常工作** | ✅ **100% 物理鼠标 0 移动，零干扰** |
-| **窗口状态** | 必须在前台或特定状态 | ❌ 窗口必须顶层置顶 | ✅ **离屏挂载/后台静默/覆盖与最小化兼容** |
+| **安全性** | ❌ 易被特征风控/封号 | ⚠️ 易点击漂移 | ✅ **100% 外部视觉感知无内存注入，规避协议篡改风控** |
+| **鼠标干扰** | ✅ 不影响鼠标 | ❌ **严重抢夺光标，无法正常工作** | ✅ **物理鼠标 0 移动，离屏 0 弹窗，发信瞬态切焦后自动复原** |
+| **窗口状态** | 必须在前台或特定状态 | ❌ 窗口必须顶层置顶 | ✅ **离屏隐身挂载 / 后台被遮挡可用（最小化自动暂停不强弹）** |
 | **防串发机制** | 依赖内存协议解析 | ❌ 极易错位串发 | ✅ **OCR + 句柄 + 白名单三重物理熔断** |
 | **版本与拉伸适配** | 每次微信更新必须重写基址 | 依赖固定分辨率与固定窗宽 | ✅ **深浅主题 / 3.x & 4.x / 任意 DPI 与自由拖拽** |
 
@@ -90,6 +94,10 @@ flowchart LR
 
 > [!IMPORTANT]
 > 请勿将个人真实 `api_key` 或真实联系人名单提交至公共仓库；日常调试仅修改本地复制生成的 `wechat_config_dev.json`（已被 `.gitignore` 严格排除）。
+
+> [!TIP]
+> - **环境要求**：推荐 **Windows 10 / 11 + Python 3.10–3.12**（避免 3.13+ 上 `onnxruntime` 轮子兼容问题）。
+> - **运行前提**：首次运行会自动加载本地 RapidOCR 模型；运行时需保持 PC 微信已登录且处于**可见或离屏状态**（切勿最小化到任务栏，否则引擎会自动暂停监听）。
 
 #### 1. 克隆仓库
 ```bash
@@ -103,8 +111,12 @@ pip install -r requirements.txt
 ```
 
 #### 3. 配置文件准备
-复制配置模板文件：
-```bash
+复制配置模板文件（Windows PowerShell 或 CMD）：
+```powershell
+# PowerShell
+Copy-Item wechat_config.example.json wechat_config_dev.json
+
+# CMD
 copy wechat_config.example.json wechat_config_dev.json
 ```
 在 `wechat_config_dev.json` 中配置您的 `api_key`、`api_base` 以及好友白名单 `whitelist`。
@@ -119,27 +131,45 @@ python wechat_ai_bot_dev.py
 ```
 
 <details>
-<summary>展开查看完整配置模板 (`wechat_config.example.json`)</summary>
+<summary>展开查看核心配置示例（完整字段见 wechat_config.example.json）</summary>
 
 ```json
 {
     "ai_engine": "openai_api",
     "openai_api": {
-        "api_key": "sk-your-key-here",
+        "api_key": "",
         "api_base": "https://api.xiaomimimo.com/v1",
         "model": "mimo-v2.6-flash",
         "temperature": 0.7
     },
     "whitelist_mode": true,
     "whitelist": [
-        "好友微信备注名A",
-        "好友微信备注名B"
+        "好友备注A",
+        "好友备注B"
     ],
-    "friend_personas": {
-        "好友微信备注名A": "死党互损模式：说话幽默接地气、互怼开玩笑，绝不客套拘谨",
-        "默认": "真人好友模式：语气随和、口语化、真诚得体"
-    },
+    "blacklist": [
+        "微信团队",
+        "文件传输助手",
+        "腾讯新闻",
+        "微信支付",
+        "服务通知",
+        "订阅号消息"
+    ],
+    "reply_delay_seconds": 0.0,
     "check_interval_seconds": 0.8,
+    "friend_personas": {
+        "好兄弟A": "铁哥们互损：嘴硬心软爱拆台，1~2句短话顺着话茬反将一军，随口带点熟人称呼，不用敬语不客套，不真骂脏话伤感情。",
+        "熟人老友B": "知心老友日常：松弛自然、偶尔调侃接梗，像平时拿手机随手打字一样聊家常，有来有回不端架子。",
+        "默认": "真人好友模式：语气随和、口语化、真诚得体（未命中专属好友时兜底启用）"
+    },
+    "knowledge_base": {
+        "enabled": true,
+        "direct_threshold": 3000,
+        "top_k": 3,
+        "max_context_chars": 1800
+    },
+    "enable_image_vision": true,
+    "enable_voice_to_text": false,
     "prompt_preset": "🌟 真人日常 · 随和自然 (默认)"
 }
 ```
@@ -168,6 +198,21 @@ WeChat-AI-AutoReply/
 
 ---
 
+## 🧪 回归测试与开发协作
+
+在仓库根目录可直接运行 4 套自动化回归测试套件，校验视觉分割线校准、防串发匹配、多模态识图/语音及知识库检索引擎：
+
+```powershell
+python 回归测试_ROI与分割线校准.py
+python 回归测试_防串发匹配.py
+python 回归测试_多模态识图与语音.py
+python 回归测试_知识库引擎.py
+```
+
+欢迎通过 GitHub Issues 反馈使用问题或提交 Pull Request 共同完善；提交 PR 前请先确认上述 4 套回归测试全部通过，且变更中绝不包含 `wechat_config_dev.json`、个人密钥或运行日志。
+
+---
+
 ## ⚠️ 免责声明 (Disclaimer)
 
 1. 本项目仅供技术交流与计算机视觉/自动化技术学习研究使用；
@@ -178,4 +223,4 @@ WeChat-AI-AutoReply/
 
 ## 📄 开源许可证 (License)
 
-本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 许可协议开源。
+本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 许可协议开源。
