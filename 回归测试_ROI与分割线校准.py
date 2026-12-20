@@ -126,7 +126,9 @@ def run_all_tests():
         "_SYSTEM_TIME_RE",
         "_lru_set",
         "reset_scan_caches",
+        "_find_vertical_divider_peaks",
         "_find_vertical_divider",
+        "_find_horizontal_divider_peaks",
         "_find_horizontal_divider",
         "detect_wechat_dividers",
         "compute_wechat_layout",
@@ -138,6 +140,7 @@ def run_all_tests():
         "is_name_matched_strict",
         "has_red_badge_by_text_anchor",
         "extract_active_chat_title",
+        "extract_active_green_session_name",
         "parse_chat_bubbles_chromatic",
         "extract_pending_incoming_messages",
         "cfg_float",
@@ -150,6 +153,7 @@ def run_all_tests():
     get_wechat_roi_boxes = ns["get_wechat_roi_boxes"]
     ocr_crop_roi = ns["ocr_crop_roi"]
     extract_active_chat_title = ns["extract_active_chat_title"]
+    extract_active_green_session_name = ns["extract_active_green_session_name"]
 
     # 1. 浅色主题 + 手动拖拽分隔条
     img1 = build_synthetic_wechat_ui(1200, 800, sidebar_w=64, chat_start_x=430, header_h=72, input_h=240, dark=False)
@@ -304,6 +308,142 @@ def run_all_tests():
     ns["scan_and_reply_wechat"](10001)
     assert sent_records == [("张三", "收到:晚上去吃饭吗")], f"白名单主路径回复或语音时长过滤异常: {sent_records}"
     print("[PASS] 7. 白名单待回复主路径（沉降尺寸校验 + 语音时长过滤 + 发送闭环）校验通过")
+
+    # 8. 超宽左栏（62%~67%）+ ⊕ 加号紧贴分割线防越界与纯符号过滤
+    for dark_flag, w_win, h_win, sb_w, cs_x, hdr_h, inp_h in [
+        (True, 960, 720, 56, 620, 78, 180),
+        (False, 1080, 820, 62, 720, 88, 210),
+    ]:
+        img_wide = build_synthetic_wechat_ui(w_win, h_win, sidebar_w=sb_w, chat_start_x=cs_x, header_h=hdr_h, input_h=inp_h, dark=dark_flag)
+        # 在分割线左侧贴近处画一个高对比度 ⊕ 加号图标，模拟真实搜索框右侧加号
+        d_plus = ImageDraw.Draw(img_wide)
+        px, py = cs_x - 24, hdr_h // 2
+        d_plus.ellipse([px - 10, py - 10, px + 10, py + 10], outline=(180, 180, 180), width=2)
+        d_plus.line([(px - 5, py), (px + 5, py)], fill=(180, 180, 180), width=2)
+        d_plus.line([(px, py - 5), (px, py + 5)], fill=(180, 180, 180), width=2)
+
+        lay_w = compute_wechat_layout(w_win, h_win, img_wide)
+        assert abs(lay_w["chat_start_x"] - cs_x) <= 2, f"超宽左栏({cs_x}/{w_win})校准偏差: {lay_w}"
+        rois_w = get_wechat_roi_boxes(lay_w)
+        assert rois_w["header"][0] > lay_w["chat_start_x"], f"header_box 不得向左越界吃进左栏: {rois_w['header']} vs {lay_w['chat_start_x']}"
+
+        # 模拟 OCR 即使回传了靠近分割线的 ⊕/+/单字与真实昵称，也必须严格过滤左侧及纯符号噪声，保留真实单字/英文/长群名
+        mock_hdr_items = [
+            ([[cs_x - 28, 20], [cs_x - 8, 20], [cs_x - 8, 44], [cs_x - 28, 44]], "⊕", 0.92),
+            ([[cs_x - 2, 20], [cs_x + 12, 20], [cs_x + 12, 44], [cs_x - 2, 44]], "+", 0.90),
+            ([[cs_x + 12, 20], [cs_x + 28, 20], [cs_x + 28, 44], [cs_x + 12, 44]], "＋", 0.90),
+            ([[cs_x + 24, 20], [cs_x + 90, 20], [cs_x + 90, 48], [cs_x + 24, 48]], "feng", 0.99),
+        ]
+        assert extract_active_chat_title(mock_hdr_items, lay_w) == "feng", "顶栏应过滤左侧加号与纯符号"
+        assert extract_active_chat_title([
+            ([[cs_x + 24, 20], [cs_x + 56, 20], [cs_x + 56, 48], [cs_x + 24, 48]], "杰", 0.99),
+        ], lay_w) == "杰", "合法单字昵称不得被误杀"
+        assert extract_active_chat_title([
+            ([[cs_x + 24, 20], [cs_x + 260, 20], [cs_x + 260, 48], [cs_x + 24, 48]], "吃喝玩乐群(25)", 0.99),
+        ], lay_w) == "吃喝玩乐群(25)", "长群名(人数)应完整保留"
+    print("[PASS] 8. 超宽左栏（62%~67%）+ ⊕ 紧贴分割线防越界与符号过滤校验通过")
+
+    # 9. 微信 4.0 深色/浅色顶部双横线（控制条底边 + 顶栏细线）+ 底部边框线免疫
+    for dark_flag in (True, False):
+        W4, H4 = 2000, 1392
+        c_top_bar = (42, 42, 42) if dark_flag else (190, 190, 190)
+        c_chat_bg = (30, 30, 30) if dark_flag else (250, 250, 250)
+        c_line = (39, 39, 39) if dark_flag else (238, 238, 238)
+        img4 = build_synthetic_wechat_ui(W4, H4, sidebar_w=106, chat_start_x=572, header_h=142, input_h=336, dark=dark_flag)
+        d4 = ImageDraw.Draw(img4)
+        # 构造右侧顶部 54px 控制条色块阶跃 + 142px 聊天顶栏 1px 细线 + 最底部 1372px 边框线
+        d4.rectangle([573, 0, W4 - 1, 53], fill=c_top_bar)
+        d4.rectangle([573, 54, W4 - 1, 141], fill=c_chat_bg)
+        d4.line([(573, 54), (W4 - 1, 54)], fill=c_line, width=1)
+        d4.line([(573, 142), (W4 - 1, 142)], fill=c_line, width=1)
+        d4.line([(573, 1372), (W4 - 1, 1372)], fill=c_line, width=1)
+
+        for sc_arg in (2.0, None):
+            lay4 = compute_wechat_layout(W4, H4, img4, scale=sc_arg)
+            assert abs(lay4["sidebar_w"] - 106) <= 2, f"4.0 sidebar_w 偏差(scale={sc_arg}): {lay4}"
+            assert abs(lay4["chat_start_x"] - 572) <= 2, f"4.0 chat_start_x 偏差(scale={sc_arg}): {lay4}"
+            assert abs(lay4["titlebar_h"] - 54) <= 2, f"4.0 titlebar_h 偏差(scale={sc_arg}): {lay4}"
+            assert abs(lay4["header_h"] - 142) <= 2, f"4.0 误锁顶部控制条导致 header_h 偏差(scale={sc_arg}): {lay4}"
+            assert abs(lay4["input_h"] - 336) <= 2, f"4.0 input_h 偏差(scale={sc_arg}): {lay4}"
+            r4 = get_wechat_roi_boxes(lay4)
+            assert r4["header"][1] > 54 and r4["header"][0] > lay4["chat_start_x"], f"4.0 header ROI 异常: {r4}"
+    print("[PASS] 9. 微信 4.0 深色/浅色双横线（控制条底边+顶栏细线）+ 底框免疫校验通过")
+
+    # 10. 矮窗口高占比绿条 + 深色极低对比度图标栏(灰度差=3) + 极端输入框高度(45%H / 75px)
+    for inp_extreme in (252, 75):
+        img10 = Image.new("RGB", (900, 560), (30, 30, 30))
+        d10 = ImageDraw.Draw(img10)
+        d10.rectangle([0, 0, 55, 559], fill=(44, 44, 44))      # 灰度 44
+        d10.rectangle([56, 0, 359, 559], fill=(47, 47, 47))    # 灰度 47（极低对比度差仅 3）
+        d10.rectangle([57, 130, 359, 270], fill=(45, 165, 95)) # 占列表高度 25% 的大绿条
+        d10.line([(360, 0), (360, 559)], fill=(39, 39, 39), width=1)
+        d10.line([(360, 70), (899, 70)], fill=(39, 39, 39), width=1)
+        d10.line([(360, 560 - inp_extreme), (899, 560 - inp_extreme)], fill=(39, 39, 39), width=1)
+        lay10 = compute_wechat_layout(900, 560, img10, scale=1.0)
+        assert abs(lay10["sidebar_w"] - 56) <= 2, f"低对比度图标栏校准失败: {lay10}"
+        assert abs(lay10["chat_start_x"] - 360) <= 2, f"高占比绿条下 chat_start_x 校准失败: {lay10}"
+        assert abs(lay10["header_h"] - 70) <= 2, f"矮窗口 header_h 校准失败: {lay10}"
+        assert abs(lay10["input_h"] - inp_extreme) <= 2, f"极端 input_h({inp_extreme}) 校准失败: {lay10}"
+    print("[PASS] 10. 矮窗口高占比绿条 + 深色极低对比度图标栏 + 极端输入框高度校验通过")
+
+    # 11. 多分辨率/多 DPI 全矩阵自由拉伸扫描（100%~200% DPI / 窄屏 / 半屏 / 超宽带鱼屏 / 深浅色）
+    matrix_cases = [
+        (1000, 700, 56, 260, 70, 160, 1.0, False),
+        (1000, 700, 56, 620, 70, 160, 1.0, True),
+        (1250, 880, 70, 420, 88, 220, 1.25, False),
+        (1500, 1050, 84, 910, 105, 260, 1.5, True),
+        (1920, 1080, 70, 540, 85, 240, 1.25, False),
+        (3000, 1200, 112, 460, 140, 320, 2.0, True),
+        (3440, 1440, 56, 256, 70, 180, 1.0, False),
+        (3440, 1440, 56, 256, 70, 180, 1.0, True),
+    ]
+    for w_m, h_m, sb_m, cs_m, hd_m, in_m, sc_m, dk_m in matrix_cases:
+        im_m = build_synthetic_wechat_ui(w_m, h_m, sb_m, cs_m, hd_m, in_m, dark=dk_m)
+        lay_m = compute_wechat_layout(w_m, h_m, im_m, scale=sc_m)
+        assert abs(lay_m["sidebar_w"] - sb_m) <= 2, f"矩阵失败({w_m}x{h_m},sc={sc_m},dk={dk_m}) sidebar_w: {lay_m}"
+        assert abs(lay_m["chat_start_x"] - cs_m) <= 2, f"矩阵失败({w_m}x{h_m},sc={sc_m},dk={dk_m}) chat_start_x: {lay_m}"
+        assert abs(lay_m["header_h"] - hd_m) <= 2, f"矩阵失败({w_m}x{h_m},sc={sc_m},dk={dk_m}) header_h: {lay_m}"
+        assert abs(lay_m["input_h"] - in_m) <= 2, f"矩阵失败({w_m}x{h_m},sc={sc_m},dk={dk_m}) input_h: {lay_m}"
+    print(f"[PASS] 11. 多分辨率/多 DPI 全矩阵自由拉伸扫描（{len(matrix_cases)} 组场景）全部通过")
+
+    # 12. 左侧绿底激活条兜底提取（防预览行/高出时间戳/上方纯绿头像干扰 + 黑名单与 3.9 灰底隔离）
+    # Case 12.1: 100% DPI + 上方纯绿头像 + 高于昵称的截断时间戳
+    arr12_1 = np.full((700, 1000, 3), 245, dtype=np.uint8)
+    arr12_1[110:154, 68:112] = [10, 200, 80]
+    arr12_1[200:264, 56:300] = [7, 193, 96]
+    lay12_1 = {"sidebar_w": 56, "chat_start_x": 300, "total_w_px": 1000, "total_h_px": 700}
+    items12_1 = [
+        (122.0, 160.0, "绿头像路人", [[120, 114], [200, 114], [200, 130], [120, 130]]),
+        (146.0, 170.0, "路人消息", [[120, 138], [220, 138], [220, 154], [120, 154]]),
+        (220.0, 275.0, "昨天 18:...", [[250, 212], [295, 212], [295, 228], [250, 228]]),
+        (222.0, 145.0, "feng", [[120, 214], [170, 214], [170, 230], [120, 230]]),
+        (246.0, 190.0, "Hello Google...", [[120, 238], [260, 238], [260, 254], [120, 254]]),
+    ]
+    assert extract_active_green_session_name(items12_1, arr12_1, lay12_1, scale=1.0) == "feng"
+
+    # Case 12.2: 200% DPI + 时间戳在同行且高于昵称 + 下方预览行
+    arr12_2 = np.full((1392, 2000, 3), 24, dtype=np.uint8)
+    arr12_2[304:416, 106:572] = [7, 193, 96]
+    lay12_2 = {"sidebar_w": 106, "chat_start_x": 572, "total_w_px": 2000, "total_h_px": 1392}
+    items12_2 = [
+        (329.0, 525.5, "16:46", [[500, 316], [551, 316], [551, 342], [500, 342]]),
+        (330.0, 255.5, "赵帅棋", [[210, 316], [301, 316], [301, 344], [210, 344]]),
+        (367.0, 269.0, "[视频通话]", [[210, 354], [328, 354], [328, 380], [210, 380]]),
+    ]
+    assert extract_active_green_session_name(items12_2, arr12_2, lay12_2, scale=2.0) == "赵帅棋"
+
+    # Case 12.3: 黑名单拦截（防止黑名单联系人或系统项的预览绕过）
+    items12_3 = [
+        (222.0, 145.0, "微信支付", [[120, 214], [200, 214], [200, 230], [120, 230]]),
+        (246.0, 190.0, "收款到账10元", [[120, 238], [260, 238], [260, 254], [120, 254]]),
+    ]
+    assert extract_active_green_session_name(items12_3, arr12_1, lay12_1, scale=1.0, blacklist=["微信支付"]) is None
+
+    # Case 12.4: 微信 3.9 灰底选中应返回 None
+    arr12_4 = np.full((700, 1000, 3), 245, dtype=np.uint8)
+    arr12_4[200:264, 56:300] = [200, 200, 200]
+    assert extract_active_green_session_name(items12_1, arr12_4, lay12_1, scale=1.0) is None
+    print("[PASS] 12. 左栏绿条兜底昵称提取（抗绿头像/高出时间戳/黑名单/3.9灰底）全部通过")
 
     print("\n✅ 全部 ROI 裁切与视觉分割线校准测试 PASS，零缺陷！")
 

@@ -378,15 +378,15 @@ def get_window_dpi_scale(hwnd=None):
     except Exception:
         return 1.0
 
-def _find_vertical_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_x):
-    """基于垂直连续灰度边缘投影精准定位 1px 竖向分割线（兼容浅色/深色主题与步进色块边界）"""
+def _find_vertical_divider_peaks(arr_rgb, x_min, x_max, y_min, y_max, fallback_x, cluster_gap=14):
+    """基于垂直连续灰度边缘投影与四分位距(IQR)抗干扰聚类，精准定位竖向分割线候选峰（兼容浅色/极低对比度深色主题与高亮绿条）"""
     H, W = arr_rgb.shape[:2]
     x_min = max(2, int(x_min))
     x_max = min(W - 3, int(x_max))
     y_min = max(0, int(y_min))
     y_max = min(H, int(y_max))
     if x_max - x_min < 8 or y_max - y_min < 60:
-        return None
+        return []
 
     step_y = 4 if (y_max - y_min) >= 320 else 2
     sub = arr_rgb[y_min:y_max:step_y, x_min - 1:x_max + 2]
@@ -395,37 +395,98 @@ def _find_vertical_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_x):
         + sub[:, :, 1].astype(np.int16) * 6
         + sub[:, :, 2].astype(np.int16) * 1
     ) // 10
-    left_diff = np.abs(g[:, 1:-1] - g[:, :-2])
-    right_diff = np.abs(g[:, 2:] - g[:, 1:-1])
+    center = g[:, 1:-1]
+    left_diff = np.abs(center - g[:, :-2])
+    right_diff = np.abs(g[:, 2:] - center)
     step_diff = np.abs(g[:, 2:] - g[:, :-2])
     edge = np.maximum(np.maximum(left_diff, right_diff), step_diff)
-    continuity = np.mean(edge >= 4, axis=0)
-    col_std = np.std(g[:, 1:-1], axis=0)
+    cont4 = np.mean(edge >= 4, axis=0)
+    cont2 = np.mean(edge >= 2, axis=0)
+    col_iqr = np.percentile(center, 80, axis=0) - np.percentile(center, 20, axis=0)
+    col_std = np.std(center, axis=0)
     mean_edge = np.mean(edge, axis=0)
 
-    valid = (continuity >= 0.72) & (col_std <= 24.0)
-    if not np.any(valid):
-        return None
+    valid1 = (cont4 >= 0.72) & (col_iqr <= 20.0)
+    if np.any(valid1):
+        valid = valid1
+        continuity = cont4
+    else:
+        valid2 = (cont2 >= 0.88) & (col_iqr <= 10.0)
+        if not np.any(valid2):
+            return []
+        valid = valid2
+        continuity = cont2
 
     xs = np.arange(x_min, x_max + 1, dtype=np.float32)
     scores = (
         continuity * 100.0
-        - col_std * 0.35
-        + np.minimum(mean_edge, 30.0) * 0.45
-        - np.abs(xs - float(fallback_x)) / float(max(1, W)) * 6.0
+        - col_iqr * 0.5
+        - col_std * 0.15
+        + np.minimum(mean_edge, 24.0) * 0.35
+        - np.abs(xs - float(fallback_x)) / float(max(1, W)) * 4.0
     )
-    scores = np.where(valid, scores, -1e9)
-    return int(x_min + int(np.argmax(scores)))
 
-def _find_horizontal_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_y):
-    """基于水平连续灰度边缘投影精准定位 1px 横向分割线（兼容浅色/深色主题与高分屏）"""
+    valid_idx = np.where(valid)[0]
+    clusters = []
+    curr = [int(valid_idx[0])]
+    for idx in valid_idx[1:]:
+        idx = int(idx)
+        if idx - curr[-1] <= cluster_gap:
+            curr.append(idx)
+        else:
+            clusters.append(curr)
+            curr = [idx]
+    clusters.append(curr)
+
+    peaks = []
+    for cl in clusters:
+        best_idx = max(cl, key=lambda i: float(scores[i]))
+        best_score = float(scores[best_idx])
+        # 若紧邻右侧 1~2px 同属高连续边界且背景方差明显更小（远离列表文字/绿条干扰），优先落到干净右侧边沿
+        for j in (best_idx + 1, best_idx + 2):
+            if j in cl and continuity[j] >= max(0.88, continuity[best_idx] - 0.04):
+                if col_std[j] < col_std[best_idx] * 0.5 and col_std[best_idx] > 8.0:
+                    best_idx = j
+                    break
+
+        best_x = int(x_min + best_idx)
+        l1, l2 = max(0, best_x - 12), max(1, best_x - 3)
+        r1, r2 = min(W - 1, best_x + 4), min(W, best_x + 13)
+        if l2 > l1 and r2 > r1:
+            sub_l = arr_rgb[y_min:y_max:step_y, l1:l2]
+            sub_r = arr_rgb[y_min:y_max:step_y, r1:r2]
+            gl = (sub_l[:, :, 0].astype(np.int16) * 3 + sub_l[:, :, 1].astype(np.int16) * 6 + sub_l[:, :, 2].astype(np.int16) * 1) // 10
+            gr = (sub_r[:, :, 0].astype(np.int16) * 3 + sub_r[:, :, 1].astype(np.int16) * 6 + sub_r[:, :, 2].astype(np.int16) * 1) // 10
+            bg_diff = float(abs(float(np.median(gl)) - float(np.median(gr))))
+        else:
+            bg_diff = 0.0
+
+        peaks.append({
+            "x": best_x,
+            "score": best_score,
+            "cont": float(continuity[best_idx]),
+            "bg_diff": bg_diff,
+        })
+
+    peaks.sort(key=lambda p: p["x"])
+    return peaks
+
+def _find_vertical_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_x):
+    """基于垂直连续灰度边缘投影精准定位 1px 竖向分割线（兼容浅色/深色主题与步进色块边界）"""
+    peaks = _find_vertical_divider_peaks(arr_rgb, x_min, x_max, y_min, y_max, fallback_x)
+    if not peaks:
+        return None
+    return int(max(peaks, key=lambda p: p["score"])["x"])
+
+def _find_horizontal_divider_peaks(arr_rgb, x_min, x_max, y_min, y_max, fallback_y, cluster_gap=12):
+    """基于水平连续灰度边缘投影与四分位距(IQR)抗干扰聚类，精准定位横向分割线候选峰（按 y 升序返回）"""
     H, W = arr_rgb.shape[:2]
     x_min = max(0, int(x_min))
     x_max = min(W, int(x_max))
     y_min = max(2, int(y_min))
     y_max = min(H - 3, int(y_max))
     if x_max - x_min < 80 or y_max - y_min < 8:
-        return None
+        return []
 
     step_x = 4 if (x_max - x_min) >= 320 else 2
     sub = arr_rgb[y_min - 1:y_max + 2, x_min:x_max:step_x]
@@ -434,110 +495,258 @@ def _find_horizontal_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_y):
         + sub[:, :, 1].astype(np.int16) * 6
         + sub[:, :, 2].astype(np.int16) * 1
     ) // 10
-    top_diff = np.abs(g[1:-1, :] - g[:-2, :])
-    bot_diff = np.abs(g[2:, :] - g[1:-1, :])
+    center = g[1:-1, :]
+    top_diff = np.abs(center - g[:-2, :])
+    bot_diff = np.abs(g[2:, :] - center)
     step_diff = np.abs(g[2:, :] - g[:-2, :])
     edge = np.maximum(np.maximum(top_diff, bot_diff), step_diff)
-    continuity = np.mean(edge >= 4, axis=1)
-    row_std = np.std(g[1:-1, :], axis=1)
+    cont4 = np.mean(edge >= 4, axis=1)
+    cont2 = np.mean(edge >= 2, axis=1)
+    row_iqr = np.percentile(center, 80, axis=1) - np.percentile(center, 20, axis=1)
+    row_std = np.std(center, axis=1)
     mean_edge = np.mean(edge, axis=1)
 
-    valid = (continuity >= 0.72) & (row_std <= 20.0)
-    if not np.any(valid):
-        return None
+    valid1 = (cont4 >= 0.72) & (row_iqr <= 16.0)
+    if np.any(valid1):
+        valid = valid1
+        continuity = cont4
+    else:
+        valid2 = (cont2 >= 0.90) & (row_iqr <= 8.0)
+        if not np.any(valid2):
+            return []
+        valid = valid2
+        continuity = cont2
 
     ys = np.arange(y_min, y_max + 1, dtype=np.float32)
     scores = (
         continuity * 100.0
-        - row_std * 0.35
-        + np.minimum(mean_edge, 30.0) * 0.45
-        - np.abs(ys - float(fallback_y)) / float(max(1, H)) * 6.0
+        - row_iqr * 0.5
+        - row_std * 0.15
+        + np.minimum(mean_edge, 24.0) * 0.35
+        - np.abs(ys - float(fallback_y)) / float(max(1, H)) * 4.0
     )
-    scores = np.where(valid, scores, -1e9)
-    return int(y_min + int(np.argmax(scores)))
 
-def detect_wechat_dividers(arr_rgb, base_layout):
+    valid_idx = np.where(valid)[0]
+    clusters = []
+    curr = [int(valid_idx[0])]
+    for idx in valid_idx[1:]:
+        idx = int(idx)
+        if idx - curr[-1] <= cluster_gap:
+            curr.append(idx)
+        else:
+            clusters.append(curr)
+            curr = [idx]
+    clusters.append(curr)
+
+    peaks = []
+    for cl in clusters:
+        best_idx = max(cl, key=lambda i: float(scores[i]))
+        best_score = float(scores[best_idx])
+        best_y = int(y_min + best_idx)
+
+        t1, t2 = max(0, best_y - 10), max(1, best_y - 3)
+        b1, b2 = min(H - 1, best_y + 4), min(H, best_y + 11)
+        if t2 > t1 and b2 > b1:
+            sub_t = arr_rgb[t1:t2, x_min:x_max:step_x]
+            sub_b = arr_rgb[b1:b2, x_min:x_max:step_x]
+            gt = (sub_t[:, :, 0].astype(np.int16) * 3 + sub_t[:, :, 1].astype(np.int16) * 6 + sub_t[:, :, 2].astype(np.int16) * 1) // 10
+            gb = (sub_b[:, :, 0].astype(np.int16) * 3 + sub_b[:, :, 1].astype(np.int16) * 6 + sub_b[:, :, 2].astype(np.int16) * 1) // 10
+            bg_diff = float(abs(float(np.median(gt)) - float(np.median(gb))))
+        else:
+            bg_diff = 0.0
+
+        peaks.append({
+            "y": best_y,
+            "score": best_score,
+            "cont": float(continuity[best_idx]),
+            "bg_diff": bg_diff,
+        })
+
+    peaks.sort(key=lambda p: p["y"])
+    return peaks
+
+def _find_horizontal_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_y):
+    """基于水平连续灰度边缘投影精准定位 1px 横向分割线（兼容浅色/深色主题与高分屏）"""
+    peaks = _find_horizontal_divider_peaks(arr_rgb, x_min, x_max, y_min, y_max, fallback_y)
+    if not peaks:
+        return None
+    return int(max(peaks, key=lambda p: p["score"])["y"])
+
+def detect_wechat_dividers(arr_rgb, base_layout, scale=None):
     """
-    微信视觉分割线自动校准引擎（纯 NumPy，<2ms，零新增依赖）：
-    自动定位 chat_start_x / sidebar_w / header_h / input_h 真实像素位置，
-    完美适配手动拖拽分隔条、超宽屏/最大化及 200% DPI 场景；任意边界不达标即自动回退原比例。
+    微信视觉分割线自动校准引擎（纯 NumPy，<3ms，零新增依赖）：
+    自动定位 sidebar_w / chat_start_x / titlebar_h / header_h / input_h 真实像素位置，
+    通杀深色/浅色主题、微信 3.9/4.0 布局、任意 DPI (100%~250%+) 与左栏超宽自由拉伸。
     """
     global _LAST_CALIBRATED_LOG_KEY
     if arr_rgb is None or not isinstance(arr_rgb, np.ndarray) or arr_rgb.ndim != 3:
         return base_layout
     H, W = arr_rgb.shape[:2]
-    if W < 500 or H < 400 or W != base_layout["total_w_px"] or H != base_layout["total_h_px"]:
+    if W < 420 or H < 360 or W != base_layout["total_w_px"] or H != base_layout["total_h_px"]:
         return base_layout
 
     sidebar_w = int(base_layout["sidebar_w"])
     chat_start_x = int(base_layout["chat_start_x"])
+    titlebar_h = int(base_layout.get("titlebar_h", 0) or 0)
     header_h = int(base_layout["header_h"])
     input_h = int(base_layout["input_h"])
     calibrated_fields = []
 
-    # 1. 校准会话列表与聊天区竖向分割线 (chat_start_x)
-    det_chat_x = _find_vertical_divider(
-        arr_rgb,
-        x_min=max(180, int(0.10 * W)),
-        x_max=min(W - 260, int(0.52 * W)),
-        y_min=int(0.15 * H),
-        y_max=int(0.90 * H),
-        fallback_x=chat_start_x,
-    )
-    if det_chat_x is not None and 160 <= det_chat_x <= (W - 240):
-        chat_start_x = det_chat_x
-        calibrated_fields.append("chat_start_x")
+    has_scale = (scale is not None)
+    try:
+        scale_val = float(scale) if has_scale else 0.0
+    except Exception:
+        scale_val = 0.0
+    valid_scale = (0.8 <= scale_val <= 3.5)
 
-    # 2. 校准最左功能图标栏与会话列表竖向分割线 (sidebar_w)
+    # 1. 优先校准最左功能图标栏与会话列表竖向分割线 (sidebar_w：仅随 DPI 缩放，不随拖拽变宽)
+    if valid_scale:
+        sb_x_min = max(30, int(34 * scale_val))
+        sb_x_max = min(int(0.25 * W), max(120, int(92 * scale_val)))
+    else:
+        sb_x_min = max(30, int(0.02 * W))
+        sb_x_max = min(int(0.22 * W), max(180, int(0.16 * W)))
+
     det_sidebar_w = _find_vertical_divider(
         arr_rgb,
-        x_min=max(36, int(0.025 * W)),
-        x_max=min(chat_start_x - 110, max(160, int(0.12 * W))),
-        y_min=int(0.15 * H),
-        y_max=int(0.88 * H),
+        x_min=sb_x_min,
+        x_max=sb_x_max,
+        y_min=int(0.10 * H),
+        y_max=int(0.92 * H),
         fallback_x=sidebar_w,
     )
-    if det_sidebar_w is not None and 36 <= det_sidebar_w <= (chat_start_x - 100):
+    sidebar_hit = False
+    if det_sidebar_w is not None and 30 <= det_sidebar_w <= int(0.25 * W):
         sidebar_w = det_sidebar_w
+        sidebar_hit = True
         calibrated_fields.append("sidebar_w")
 
-    # 3. 校准顶栏标题与聊天气泡区横向分割线 (header_h)
-    right_x1 = min(W - 40, chat_start_x + 20)
-    right_x2 = max(right_x1 + 20, W - 20)
-    det_header_y = _find_horizontal_divider(
+    if valid_scale:
+        scale_eff = scale_val
+    elif sidebar_hit:
+        scale_eff = max(1.0, min(3.0, float(sidebar_w) / 56.0))
+    else:
+        scale_eff = max(1.0, min(2.5, float(H) / 800.0))
+
+    # 2. 校准会话列表与聊天区竖向分割线 (chat_start_x：彻底解除 0.52*W 硬上限，支持左栏超宽拖拽至 75% 及带鱼屏极窄左栏)
+    cs_x_min = sidebar_w + max(120, int(115 * scale_eff))
+    cs_x_max = min(W - max(140, int(0.16 * W)), int(0.75 * W))
+    v_peaks = _find_vertical_divider_peaks(
+        arr_rgb,
+        x_min=cs_x_min,
+        x_max=cs_x_max,
+        y_min=int(0.08 * H),
+        y_max=int(0.92 * H),
+        fallback_x=chat_start_x,
+    )
+    det_chat_x = None
+    if v_peaks:
+        if len(v_peaks) == 1:
+            det_chat_x = v_peaks[0]["x"]
+        else:
+            # 多峰时（如右侧打开聊天信息抽屉）校验顶部区间 [0.06H..0.22H] 连续性并优先靠左真实分割线
+            y_t1, y_t2 = max(2, int(0.06 * H)), min(H - 2, int(0.22 * H))
+            step_ty = 2
+            best_cand = None
+            best_rank = -1e9
+            for p in v_peaks:
+                px = p["x"]
+                sub_t = arr_rgb[y_t1:y_t2:step_ty, max(0, px - 1):min(W, px + 2)]
+                top_cont = 0.0
+                if sub_t.shape[1] >= 3 and sub_t.shape[0] >= 8:
+                    gt = (sub_t[:, :, 0].astype(np.int16) * 3 + sub_t[:, :, 1].astype(np.int16) * 6 + sub_t[:, :, 2].astype(np.int16) * 1) // 10
+                    et = np.maximum(np.maximum(np.abs(gt[:, 1:-1] - gt[:, :-2]), np.abs(gt[:, 2:] - gt[:, 1:-1])), np.abs(gt[:, 2:] - gt[:, :-2]))
+                    top_cont = float(np.mean(et >= 2))
+                rank = p["score"] + (15.0 if p["bg_diff"] >= 3.0 else 0.0) + top_cont * 30.0
+                if rank > best_rank:
+                    best_rank = rank
+                    best_cand = px
+            det_chat_x = best_cand
+
+    if det_chat_x is not None and (sidebar_w + 90) <= det_chat_x <= (W - max(140, int(0.16 * W))):
+        chat_start_x = int(det_chat_x)
+        calibrated_fields.append("chat_start_x")
+
+    # 补查 sidebar_w（仅当 Step 1 未命中且 Step 2 已确认 chat_start_x 时在更窄区间复探）
+    if not sidebar_hit:
+        det_sb_fb = _find_vertical_divider(
+            arr_rgb,
+            x_min=max(30, int(0.02 * W)),
+            x_max=min(chat_start_x - 100, max(180, int(0.20 * W))),
+            y_min=int(0.10 * H),
+            y_max=int(0.92 * H),
+            fallback_x=sidebar_w,
+        )
+        if det_sb_fb is not None and 30 <= det_sb_fb <= (chat_start_x - 90):
+            sidebar_w = det_sb_fb
+            calibrated_fields.append("sidebar_w")
+            if not valid_scale:
+                scale_eff = max(1.0, min(3.0, float(sidebar_w) / 56.0))
+
+    # 3. 校准顶栏标题与聊天气泡区横向分割线 (兼容微信 3.9 单横线与微信 4.0 顶部双横线)
+    right_x1 = min(W - 30, chat_start_x + 20)
+    right_x2 = max(right_x1 + 30, W - 20)
+    hdr_y_min = max(24, int(0.025 * H))
+    hdr_y_max = min(int(0.24 * H), max(220, int(135 * scale_eff)))
+    h_peaks = _find_horizontal_divider_peaks(
         arr_rgb,
         x_min=right_x1,
         x_max=right_x2,
-        y_min=max(36, int(0.04 * H)),
-        y_max=min(220, int(0.16 * H)),
+        y_min=hdr_y_min,
+        y_max=hdr_y_max,
         fallback_y=header_h,
     )
-    if det_header_y is not None and 36 <= det_header_y <= int(0.20 * H):
-        header_h = det_header_y
+    valid_h = [p for p in h_peaks if 36 <= p["y"] <= int(0.22 * H)]
+    if len(valid_h) == 1:
+        header_h = valid_h[0]["y"]
+        titlebar_h = 0
         calibrated_fields.append("header_h")
+    elif len(valid_h) >= 2:
+        p_top = valid_h[0]
+        min_gap = max(28, int(25 * scale_eff))
+        max_hdr_y = min(int(0.22 * H), max(220, int(125 * scale_eff)))
+        lower = [p for p in valid_h[1:] if (p["y"] - p_top["y"]) >= min_gap and p["y"] <= max_hdr_y]
+        if lower and (p_top["y"] <= int(48 * scale_eff) or p_top["bg_diff"] >= 6.0):
+            # 微信 4.0 顶部控制条底边 + 真正聊天顶栏分隔线
+            thin_high = [p for p in lower if p["cont"] >= 0.80 and p["bg_diff"] <= 8.0]
+            if thin_high:
+                chosen = max(thin_high, key=lambda p: p["score"])
+            else:
+                high_cont = [p for p in lower if p["cont"] >= 0.80]
+                chosen = max(high_cont or lower, key=lambda p: p["score"])
+            titlebar_h = p_top["y"]
+            header_h = chosen["y"]
+            calibrated_fields.append("header_h")
+        else:
+            min_single_y = int(44 * scale_eff)
+            cands = [p for p in valid_h if p["y"] >= min_single_y] or valid_h
+            header_h = max(cands, key=lambda p: p["score"])["y"]
+            titlebar_h = 0
+            calibrated_fields.append("header_h")
 
-    # 4. 校准聊天气泡区与底部输入框横向分割线 (input_h = H - y_div)
+    # 4. 校准聊天气泡区与底部输入框横向分割线 (放宽上下拖拽区间，并避开最底部窗口边线)
     det_input_y = _find_horizontal_divider(
         arr_rgb,
         x_min=right_x1,
         x_max=right_x2,
-        y_min=max(header_h + 150, int(0.50 * H)),
-        y_max=H - max(70, int(0.08 * H)),
+        y_min=max(header_h + 110, int(0.35 * H)),
+        y_max=H - max(60, int(0.06 * H)),
         fallback_y=H - input_h,
     )
     if det_input_y is not None:
         cand_input_h = H - det_input_y
-        if max(70, int(0.08 * H)) <= cand_input_h <= int(0.48 * H) and (header_h + cand_input_h) < (H - 140):
+        if max(60, int(0.06 * H)) <= cand_input_h <= int(0.60 * H) and (header_h + cand_input_h) < (H - 110):
             input_h = cand_input_h
             calibrated_fields.append("input_h")
 
     # 最终几何一致性护栏
-    if not (sidebar_w < chat_start_x - 100 and chat_start_x < W - 220 and (header_h + input_h) < H - 140):
+    if not (sidebar_w < chat_start_x - 90 and chat_start_x < W - max(135, int(0.15 * W)) and (header_h + input_h) < H - 110):
         return base_layout
 
     result = {
         "sidebar_w": sidebar_w,
         "chat_start_x": chat_start_x,
+        "titlebar_h": titlebar_h,
         "header_h": header_h,
         "input_h": input_h,
         "total_w_px": W,
@@ -552,17 +761,18 @@ def detect_wechat_dividers(arr_rgb, base_layout):
             or abs(header_h - base_layout["header_h"]) > 15
             or abs(sidebar_w - base_layout["sidebar_w"]) > 15
         )
-        log_key = (W, H, sidebar_w, chat_start_x, header_h, input_h)
+        log_key = (W, H, sidebar_w, chat_start_x, titlebar_h, header_h, input_h)
         if shifted and log_key != _LAST_CALIBRATED_LOG_KEY:
             _LAST_CALIBRATED_LOG_KEY = log_key
             log(
                 f"📐 [分割线自动校准] {W}x{H} -> "
                 f"sidebar_w={sidebar_w}, chat_start_x={chat_start_x}, "
-                f"header_h={header_h}, input_h={input_h} (命中: {','.join(calibrated_fields)})"
+                f"titlebar_h={titlebar_h}, header_h={header_h}, input_h={input_h} "
+                f"(命中: {','.join(calibrated_fields)})"
             )
     return result
 
-def compute_wechat_layout(W, H, img=None):
+def compute_wechat_layout(W, H, img=None, scale=None):
     """
     基于微信 PC 客户端原生物理布局结构计算关键区域：
     - 默认按窗口比例计算基线布局（100% 向后兼容）；
@@ -576,6 +786,7 @@ def compute_wechat_layout(W, H, img=None):
     base_layout = {
         "sidebar_w": sidebar_w,
         "chat_start_x": chat_start_x,
+        "titlebar_h": 0,
         "header_h": header_h,
         "input_h": input_h,
         "total_w_px": W,
@@ -585,7 +796,7 @@ def compute_wechat_layout(W, H, img=None):
         return base_layout
     try:
         arr_rgb = img if isinstance(img, np.ndarray) else np.asarray(img)
-        return detect_wechat_dividers(arr_rgb, base_layout)
+        return detect_wechat_dividers(arr_rgb, base_layout, scale=scale)
     except Exception:
         return base_layout
 
@@ -595,19 +806,21 @@ def get_wechat_roi_boxes(layout):
     H = int(layout["total_h_px"])
     sidebar_w = int(layout["sidebar_w"])
     chat_start_x = int(layout["chat_start_x"])
+    titlebar_h = int(layout.get("titlebar_h", 0) or 0)
     header_h = int(layout["header_h"])
     input_h = int(layout["input_h"])
 
+    hdr_y1 = max(0, titlebar_h + 2) if (0 < titlebar_h < header_h - 20) else 0
     header_box = (
-        max(0, chat_start_x - 30),
-        0,
+        min(W - 8, chat_start_x + 4),
+        hdr_y1,
         min(W, chat_start_x + int(0.80 * (W - chat_start_x))),
-        min(H, header_h + 15),
+        min(H, header_h + 4),
     )
     sidebar_box = (
-        max(0, sidebar_w - 5),
-        max(0, header_h - 5),
-        min(W, chat_start_x + 5),
+        max(0, sidebar_w + 2),
+        max(0, header_h - 4),
+        min(W, max(sidebar_w + 20, chat_start_x - 2)),
         min(H, max(header_h + 20, H - 10)),
     )
     chat_box = (
@@ -1137,20 +1350,24 @@ def has_red_badge_by_text_anchor(arr, text_box, layout, scale=1.0):
 def extract_active_chat_title(res, layout):
     """
     顶栏好友昵称提取（Window-Size Invariant）：
-    严格锁定在 X >= chat_start_x 且 Y <= header_h，绝不下沉到聊天气泡区。
+    严格锁定在 X > chat_start_x 且 titlebar_h <= Y <= header_h，绝不向左越界吃进左侧搜索栏/加号或下沉到聊天气泡区。
     """
     chat_start_x = layout["chat_start_x"]
+    titlebar_h = int(layout.get("titlebar_h", 0) or 0)
     header_h = layout["header_h"]
     total_w = layout["total_w_px"]
     
     title_candidates = []
     for b, txt, sc in (res or []):
+        box_left = min(b[0][0], b[3][0])
         cx = (b[0][0] + b[1][0]) / 2.0
         cy = (b[0][1] + b[2][1]) / 2.0
         t_clean = txt.strip()
         
-        # 限制在顶栏非按钮区域（放宽至 0.78 以完整捕获长群名末尾的 (人数)，同时排除右上角窗口按钮）
-        if (chat_start_x - 30) <= cx <= (chat_start_x + int(0.78 * (total_w - chat_start_x))) and cy <= header_h:
+        # 严格限制在分割线右侧顶栏非按钮区域（绝不越过 chat_start_x 误识左侧 ⊕ 加号，同时放宽右界至 0.78 保留长群名 (人数)）
+        if box_left >= (chat_start_x + 2) and (chat_start_x + 4) <= cx <= (chat_start_x + int(0.78 * (total_w - chat_start_x))) and titlebar_h <= cy <= header_h:
+            if not t_clean or re.fullmatch(r'[+＋⊕⊗×○◯●•·\-_—=<>|/\\()\[\]{}]+', t_clean):
+                continue
             if t_clean in ["最小化", "最大化", "关闭", "设置", "聊天信息", "搜索", "表情", "发送", "文件", "截图", "语音聊天", "视频聊天", "…", "...", "口", "-", "x", "X"]:
                 continue
             title_candidates.append((cx, t_clean))
@@ -1177,6 +1394,74 @@ _SYSTEM_TIME_RE = re.compile(
     r'|\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?'
     r')$'
 )
+
+def extract_active_green_session_name(session_items, arr_wechat, layout, scale=None, blacklist=None):
+    """
+    从左侧会话列表中提取微信 4.0 绿底激活项的好友昵称（仅作为右栏顶栏空帧时的兜底）：
+    1. 按文本框自身高度带统计整行绿色像素数与占比（>1200px 且占比 >=0.35），免疫上方纯绿头像误抢；
+    2. 锁定绿像素峰值所在唯一激活行，剔除时间戳/日期后在首行按 X 从左到右取昵称；
+    3. 若命中黑名单则直接返回 None（防止黑名单联系人的消息预览绕过过滤）；微信 3.9 灰底返回 None。
+    """
+    if not session_items or arr_wechat is None or not isinstance(arr_wechat, np.ndarray) or arr_wechat.ndim != 3:
+        return None
+    sidebar_w = int(layout["sidebar_w"])
+    chat_start_x = int(layout["chat_start_x"])
+    H = arr_wechat.shape[0]
+    if chat_start_x <= sidebar_w or H <= 0:
+        return None
+
+    try:
+        scale_val = float(scale) if scale is not None else 0.0
+    except Exception:
+        scale_val = 0.0
+    if 0.8 <= scale_val <= 3.5:
+        scale_est = scale_val
+    else:
+        scale_est = max(1.0, min(3.0, float(sidebar_w) / 56.0))
+
+    pad_y = max(4, int(6 * scale_est))
+    valid_green = []
+    for cy, cx, text_clean, b in session_items:
+        if not text_clean:
+            continue
+        by1 = max(0, int(min(pt[1] for pt in b)))
+        by2 = min(H, int(max(pt[1] for pt in b)) + 1)
+        y1 = max(0, by1 - pad_y)
+        y2 = min(H, by2 + pad_y)
+        patch = arr_wechat[y1:y2, sidebar_w:chat_start_x]
+        if patch.size == 0:
+            continue
+        pr, pg, pb = patch[:, :, 0].astype(int), patch[:, :, 1].astype(int), patch[:, :, 2].astype(int)
+        gmask = (pg > pr + 25) & (pg > pb + 25) & (pg > 80)
+        gp = int(np.sum(gmask))
+        gratio = float(np.mean(gmask))
+        if gp > 1200 and gratio >= 0.35:
+            valid_green.append((cy, cx, text_clean, b, gp, gratio))
+
+    if not valid_green:
+        return None
+
+    peak = max(valid_green, key=lambda x: x[4])
+    peak_y = peak[0]
+    row_tol = max(48, int(42 * scale_est))
+    in_bar = [x for x in valid_green if abs(x[0] - peak_y) <= row_tol]
+
+    _date_words = ("昨天", "前天", "今天", "刚刚", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+    non_time = [
+        x for x in in_bar
+        if not _SYSTEM_TIME_RE.match(x[2]) and x[2] not in _date_words
+    ]
+    pool = non_time or in_bar
+    min_cy = min(x[0] for x in pool)
+    line_tol = max(12, int(10 * scale_est))
+    top_line = [x for x in pool if (x[0] - min_cy) <= line_tol]
+    top_line.sort(key=lambda x: x[1])
+    chosen = top_line[0][2]
+
+    if blacklist:
+        if any(b_name in chosen for b_name in blacklist if isinstance(b_name, str) and b_name.strip()):
+            return None
+    return chosen
 
 def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, skip_voice_duration=True):
     arr = np.array(img_rgb)
@@ -1625,7 +1910,7 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
         return False
         
     cur_W, cur_H = img_now.size
-    cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
+    cur_layout = compute_wechat_layout(cur_W, cur_H, img_now, scale=cur_scale)
     cur_rois = get_wechat_roi_boxes(cur_layout)
     
     # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（免整窗扫描，兼容 200% DPI）
@@ -1653,12 +1938,12 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
             post_click_client_point(hwnd, click_x, int(found_cand_y))
             time.sleep(0.30)  # 等待 Qt5 完成右侧视窗切换渲染
             # 🔥 纠偏后二次核验：重新抓图仅裁切顶栏 ROI 复核，绝不盲信点击一定生效（防串发红线）
-            img_chk, _, _ = grab_wechat_window(hwnd)
+            img_chk, _, chk_scale = grab_wechat_window(hwnd)
             if not img_chk:
                 log(f"🚫 [安全熔断] 纠偏后无法抓图复核顶栏，放弃本次发送防串发！")
                 return False
             chk_W, chk_H = img_chk.size
-            chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
+            chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk, scale=chk_scale)
             chk_rois = get_wechat_roi_boxes(chk_layout)
             res_hdr = ocr_crop_roi(img_chk, chk_rois["header"], max_w=1400)
             chk_title = extract_active_chat_title(res_hdr, chk_layout)
@@ -1798,7 +2083,7 @@ def scan_and_reply_wechat(hwnd):
         return
         
     arr_wechat = np.array(img_wechat)
-    layout = compute_wechat_layout(W, H, arr_wechat)
+    layout = compute_wechat_layout(W, H, arr_wechat, scale=scale)
     rois = get_wechat_roi_boxes(layout)
     
     # -------------------------------------------------------------------------
@@ -1846,7 +2131,7 @@ def scan_and_reply_wechat(hwnd):
     layout_key = (
         W, H,
         layout["sidebar_w"], layout["chat_start_x"],
-        layout["header_h"], layout["input_h"],
+        layout.get("titlebar_h", 0), layout["header_h"], layout["input_h"],
     )
     layout_changed = (layout_key != LAST_LAYOUT_KEY)
     header_changed = layout_changed or (curr_header_hash != LAST_HEADER_HASH) or (LAST_HEADER_OCR is None)
@@ -1910,24 +2195,14 @@ def scan_and_reply_wechat(hwnd):
             
     session_items.sort(key=lambda x: x[0])
     
-    active_green_text = None
-    max_green_count = 0
+    active_green_text = extract_active_green_session_name(
+        session_items, arr_wechat, layout, scale=scale, blacklist=blacklist
+    )
     red_badge_candidates = []
     
     for cy, cx, text_clean, b in session_items:
         if any(b_name in text_clean for b_name in blacklist if b_name.strip()):
             continue
-            
-        # 统计该行绿色像素强度 (寻找真正被激活的会话，转 int 杜绝浅色背景回绕溢出)
-        min_y = max(0, int(cy - 18))
-        max_y = min(H, int(cy + 18))
-        patch = arr_wechat[min_y:max_y, sidebar_w:chat_start_x]
-        pr, pg, pb = patch[:, :, 0].astype(int), patch[:, :, 1].astype(int), patch[:, :, 2].astype(int)
-        green_pixels = np.sum((pg > pr + 25) & (pg > pb + 25) & (pg > 80))
-        
-        if green_pixels > 1200 and green_pixels > max_green_count:
-            max_green_count = green_pixels
-            active_green_text = text_clean
             
         # 判定是否有新消息红点 (基于文字动态几何锚定)
         if whitelist_mode:
@@ -2061,10 +2336,10 @@ def scan_and_reply_wechat(hwnd):
                     new_chat_hash = hashlib.md5(latest_patch.tobytes()).hexdigest()
                     if new_chat_hash != curr_chat_hash:
                         time.sleep(0.15) # 等待微信 Qt5 文字渲染排版彻底完成
-                        img_settled, _, _ = grab_wechat_window(hwnd)
+                        img_settled, _, st_scale = grab_wechat_window(hwnd)
                         if img_settled:
                             st_W, st_H = img_settled.size
-                            layout_lat = compute_wechat_layout(st_W, st_H, img_settled)
+                            layout_lat = compute_wechat_layout(st_W, st_H, img_settled, scale=st_scale)
                             rois_lat = get_wechat_roi_boxes(layout_lat)
                             # 沉降后复核顶栏标题，防止沉降期间切窗串话
                             res_hdr_lat = ocr_crop_roi(img_settled, rois_lat["header"], max_w=1400)
