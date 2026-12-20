@@ -92,9 +92,6 @@ flowchart LR
 
 ### 从源码运行 (Run from Source)
 
-> [!IMPORTANT]
-> 请勿将个人真实 `api_key` 或真实联系人名单提交至公共仓库；日常调试仅修改本地复制生成的 `wechat_config_dev.json`（已被 `.gitignore` 严格排除）。
-
 > [!TIP]
 > - **环境要求**：推荐 **Windows 10 / 11 + Python 3.10–3.12**（避免 3.13+ 上 `onnxruntime` 轮子兼容问题）。
 > - **运行前提**：首次运行会自动加载本地 RapidOCR 模型；运行时需保持 PC 微信已登录且处于**可见或离屏状态**（切勿最小化到任务栏，否则引擎会自动暂停监听）。
